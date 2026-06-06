@@ -266,7 +266,11 @@ void outDAC() {
 void updateInfo() {
   display_A.clearDisplay();
   display_A.setCursor(0, 0);
-  display_A.print(" IN FPS: ");
+  display_A.print("Wifi: ");
+  display_A.println(SSID);
+  display_A.print("IP: ");
+  display_A.println(WiFi.localIP());
+  display_A.print("IN FPS: ");
   display_A.println(in_fps);
   display_A.print("OUT FPS: ");
   display_A.println(out_fps);
