@@ -272,6 +272,12 @@ void updateInfo() {
   display_A.println(SSID);
   display_A.print("IP: ");
   display_A.println(WiFi.localIP());
+  display_A.println();
+  display_A.print("DMX Univ.: ");
+  display_A.println(UNIVERSE);
+  display_A.print("DMX Ch: ");
+  display_A.println(USE_CH_VALUE);
+  display_A.println();
   display_A.print("IN FPS: ");
   display_A.println(in_fps);
   display_A.print("OUT FPS: ");
