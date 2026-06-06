@@ -61,6 +61,23 @@ int out_fps = 0;
 void updateInfo();
 void updateDmxDisplay();
 
+const uint8_t DAC_INIT_MAX_RETRIES = 10;
+const uint16_t DAC_INIT_RETRY_DELAY_MS = 100;
+
+bool initDacDevice(DFRobot_GP8403 &dac, const char* label) {
+  for (uint8_t attempt = 1; attempt <= DAC_INIT_MAX_RETRIES; ++attempt) {
+    if (dac.begin() == 0) {
+      Serial.printf("%s initialized\n", label);
+      return true;
+    }
+    Serial.printf("%s init retry %d/%d\n", label, attempt, DAC_INIT_MAX_RETRIES);
+    delay(DAC_INIT_RETRY_DELAY_MS);
+  }
+
+  Serial.printf("%s init failed\n", label);
+  return false;
+}
+
 // ===== Connect to Wifi =====
 bool connectToWifi(void) {
   bool connected = true;
@@ -105,48 +122,33 @@ bool connectToWifi(void) {
 void configurateDAC() {
   display_A.println("DAC setup...");
   display_A.display();
-  Serial.print("DAC setup...");
+  Serial.println("DAC setup...");
 
-  while (dac_A.begin() != 0) {
-    Serial.print(".");
-    delay(1000);
-  }
-  display_A.println("[A] Completed.");
+  bool okA = initDacDevice(dac_A, "DAC A");
+  display_A.println(okA ? "[A] Completed." : "[A] Failed.");
   display_A.display();
 
-  while (dac_B.begin() != 0) {
-    Serial.print(".");
-    delay(1000);
-  }
-  display_A.println("[B] Completed.");
+  bool okB = initDacDevice(dac_B, "DAC B");
+  display_A.println(okB ? "[B] Completed." : "[B] Failed.");
   display_A.display();
 
-  while (dac_C.begin() != 0) {
-    Serial.print(".");
-    delay(1000);
-  }
-  display_A.println("[C] Completed.");
+  bool okC = initDacDevice(dac_C, "DAC C");
+  display_A.println(okC ? "[C] Completed." : "[C] Failed.");
   display_A.display();
 
-  while (dac_D.begin() != 0) {
-    Serial.print(".");
-    delay(1000);
-  }
-  display_A.println("[D] Completed.");
+  bool okD = initDacDevice(dac_D, "DAC D");
+  display_A.println(okD ? "[D] Completed." : "[D] Failed.");
   display_A.display();
 
-  while (dac_E.begin() != 0) {
-    Serial.print(".");
-    delay(1000);
-  }
-  display_A.println("[E] Completed.");
+  bool okE = initDacDevice(dac_E, "DAC E");
+  display_A.println(okE ? "[E] Completed." : "[E] Failed.");
   display_A.display();
 
-  dac_A.setDACOutRange(dac_A.eOutputRange10V);
-  dac_B.setDACOutRange(dac_B.eOutputRange10V);
-  dac_C.setDACOutRange(dac_C.eOutputRange10V);
-  dac_D.setDACOutRange(dac_D.eOutputRange10V);
-  dac_E.setDACOutRange(dac_E.eOutputRange10V);
+  if (okA) dac_A.setDACOutRange(dac_A.eOutputRange10V);
+  if (okB) dac_B.setDACOutRange(dac_B.eOutputRange10V);
+  if (okC) dac_C.setDACOutRange(dac_C.eOutputRange10V);
+  if (okD) dac_D.setDACOutRange(dac_D.eOutputRange10V);
+  if (okE) dac_E.setDACOutRange(dac_E.eOutputRange10V);
 
   display_A.println("DAC setup completed");
   display_A.display();
