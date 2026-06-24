@@ -6,8 +6,8 @@
 #include "DFRobot_GP8403.h"
 
 // ===== WiFi =====
-const char* SSID = "zunda-air_2.4G";
-const char* PASSWORD = "mitarashi-nunu-hebi";
+const char* SSID = "HOKUTOSAI-SYSTEM";
+const char* PASSWORD = "vaundy0910";
 
 // ===== ArtNet =====
 ArtnetWifi artnet;
@@ -61,6 +61,36 @@ int out_fps = 0;
 void updateInfo();
 void updateDmxDisplay();
 
+const uint8_t STARTUP_LOG_ROWS = 6;
+const uint8_t STARTUP_LOG_COLS = 22;
+char startupLog[STARTUP_LOG_ROWS][STARTUP_LOG_COLS];
+uint8_t startupLogCount = 0;
+
+void renderStartupLog() {
+  display_A.clearDisplay();
+  display_A.setCursor(0, 0);
+  for (uint8_t i = 0; i < startupLogCount; ++i) {
+    display_A.println(startupLog[i]);
+  }
+  display_A.display();
+}
+
+void appendStartupLog(const char* text) {
+  if (startupLogCount < STARTUP_LOG_ROWS) {
+    strncpy(startupLog[startupLogCount], text, STARTUP_LOG_COLS - 1);
+    startupLog[startupLogCount][STARTUP_LOG_COLS - 1] = '\0';
+    startupLogCount++;
+  } else {
+    for (uint8_t i = 0; i < STARTUP_LOG_ROWS - 1; ++i) {
+      strncpy(startupLog[i], startupLog[i + 1], STARTUP_LOG_COLS - 1);
+      startupLog[i][STARTUP_LOG_COLS - 1] = '\0';
+    }
+    strncpy(startupLog[STARTUP_LOG_ROWS - 1], text, STARTUP_LOG_COLS - 1);
+    startupLog[STARTUP_LOG_ROWS - 1][STARTUP_LOG_COLS - 1] = '\0';
+  }
+  renderStartupLog();
+}
+
 const uint8_t DAC_INIT_MAX_RETRIES = 10;
 const uint16_t DAC_INIT_RETRY_DELAY_MS = 100;
 
@@ -83,15 +113,14 @@ bool connectToWifi(void) {
   bool connected = true;
   int attempts = 0;
 
-  display_A.println("WiFi Connecting...");
-  display_A.display();
+  appendStartupLog("WiFi Connecting...");
   Serial.print("WiFi Connecting...");
   WiFi.begin(SSID, PASSWORD);
 
   while (WiFi.status() != WL_CONNECTED) {
     delay(250);
     Serial.print(".");
-    if (attempts > 30) {
+    if (attempts > 10) {
       connected = false;
       break;
     }
@@ -103,15 +132,14 @@ bool connectToWifi(void) {
     Serial.println(SSID);
     Serial.print("IP: ");
     Serial.println(IPAddress(WiFi.localIP()));
-    display_A.print("Connected to ");
-    display_A.println(SSID);
-    display_A.print("IP: ");
-    display_A.println(IPAddress(WiFi.localIP()));
-    display_A.display();
+    appendStartupLog("Connected to ");
+    appendStartupLog(SSID);
+    appendStartupLog("IP: ");
+    String ipText = IPAddress(WiFi.localIP()).toString();
+    appendStartupLog(ipText.c_str());
   } else {
-    Serial.println("WiFi Connection Failed");
-    display_A.println("WiFi Connection Failed");
-    display_A.display();
+    Serial.println("Connection Failed.");
+    appendStartupLog("Connection Failed.");
     delay(3000);
   }
 
@@ -120,29 +148,23 @@ bool connectToWifi(void) {
 
 // ===== Setup DAC =====
 void configurateDAC() {
-  display_A.println("DAC setup...");
-  display_A.display();
+  appendStartupLog("DAC setup...");
   Serial.println("DAC setup...");
 
   bool okA = initDacDevice(dac_A, "DAC A");
-  display_A.println(okA ? "[A] Completed." : "[A] Failed.");
-  display_A.display();
+  if (!okA) appendStartupLog("[A] Failed.");
 
   bool okB = initDacDevice(dac_B, "DAC B");
-  display_A.println(okB ? "[B] Completed." : "[B] Failed.");
-  display_A.display();
+  if (!okB) appendStartupLog("[B] Failed.");
 
   bool okC = initDacDevice(dac_C, "DAC C");
-  display_A.println(okC ? "[C] Completed." : "[C] Failed.");
-  display_A.display();
+  if (!okC) appendStartupLog("[C] Failed.");
 
   bool okD = initDacDevice(dac_D, "DAC D");
-  display_A.println(okD ? "[D] Completed." : "[D] Failed.");
-  display_A.display();
+  if (!okD) appendStartupLog("[D] Failed.");
 
   bool okE = initDacDevice(dac_E, "DAC E");
-  display_A.println(okE ? "[E] Completed." : "[E] Failed.");
-  display_A.display();
+  if (!okE) appendStartupLog("[E] Failed.");
 
   if (okA) dac_A.setDACOutRange(dac_A.eOutputRange10V);
   if (okB) dac_B.setDACOutRange(dac_B.eOutputRange10V);
@@ -150,9 +172,8 @@ void configurateDAC() {
   if (okD) dac_D.setDACOutRange(dac_D.eOutputRange10V);
   if (okE) dac_E.setDACOutRange(dac_E.eOutputRange10V);
 
-  display_A.println("DAC setup completed");
-  display_A.display();
-  Serial.println("DAC setup completed");
+  appendStartupLog("DAC setup completed.");
+  Serial.println("DAC setup completed.");
 }
 
 // ===== ArtNet Callback =====
@@ -273,7 +294,7 @@ void updateInfo() {
   display_A.print("IP: ");
   display_A.println(WiFi.localIP());
   display_A.println();
-  display_A.print("DMX Univ.: ");
+  display_A.print("DMX Univ: ");
   display_A.println(UNIVERSE);
   display_A.print("DMX Ch: ");
   display_A.println(USE_CH_VALUE);
@@ -308,6 +329,7 @@ void setup() {
   display_B.display();
 
   configurateDAC();
+  delay(1000);
   while (!connectToWifi()) {}
 
   artnet.setArtDmxCallback(onDmxFrame);
