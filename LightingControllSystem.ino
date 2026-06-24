@@ -4,13 +4,18 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include "DFRobot_GP8403.h"
+#include "secrets.h"
 
 // ===== WiFi =====
-const char* SSID = "HOKUTOSAI-SYSTEM";
-const char* PASSWORD = "vaundy0910";
+// SSID / PASSWORD は secrets.h で定義する（リポジトリには含めない）
 
 // ===== ArtNet =====
 ArtnetWifi artnet;
+
+// ===== I2C =====
+#define I2C1_SDA 2
+#define I2C1_SCL 3
+#define I2C_CLOCK 400000  // 400kHz: OLED 転送と DAC 出力を高速化
 
 // ===== OLED =====
 #define SCREEN_A_WIDTH 128
@@ -35,6 +40,8 @@ DFRobot_GP8403 dac_B(&Wire, DAC_B_ADDRESS);
 DFRobot_GP8403 dac_C(&Wire, DAC_C_ADDRESS);
 DFRobot_GP8403 dac_D(&Wire, DAC_D_ADDRESS);
 DFRobot_GP8403 dac_E(&Wire, DAC_E_ADDRESS);
+DFRobot_GP8403* dacs[] = {&dac_A, &dac_B, &dac_C, &dac_D, &dac_E};
+const uint8_t DAC_COUNT = 5;  // 各 DAC 2ch → 計 10 ライトチャンネル
 
 // ===== DMX Data =====
 #define UNIVERSE 0
@@ -43,8 +50,14 @@ DFRobot_GP8403 dac_E(&Wire, DAC_E_ADDRESS);
 #define STROBE_CH 11
 
 volatile uint8_t light_ch_data[USE_CH_VALUE];
-uint16_t output_dac_data[USE_CH_VALUE];
 uint8_t display_ch_data[USE_CH_VALUE];
+
+// コア間のフレーム一貫性用 seqlock（奇数=書き込み中）
+volatile uint32_t dmx_seq = 0;
+
+// DAC 差分書き込み用：前回出力した値を保持
+uint16_t last_output_dac_data[USE_CH_VALUE - 1];
+bool dac_output_primed = false;
 
 // ===== Strobe =====
 volatile bool strobe_gate = true;  // true=出力ON, false=出力OFF
@@ -55,6 +68,8 @@ uint32_t last_display_version = 0;
 unsigned long lastFpsTime = 0;
 volatile uint32_t in_frameCount = 0;
 volatile uint32_t out_frameCount = 0;
+uint32_t last_in_frameCount = 0;
+uint32_t last_out_frameCount = 0;
 int in_fps = 0;
 int out_fps = 0;
 
@@ -117,10 +132,12 @@ bool connectToWifi(void) {
   Serial.print("WiFi Connecting...");
   WiFi.begin(SSID, PASSWORD);
 
-  while (WiFi.status() != WL_CONNECTED) {
+  // アソシエーション完了かつ DHCP で有効な IP を取得するまで待つ（最大 ~15 秒）
+  const int MAX_ATTEMPTS = 60;  // 250ms * 60
+  while (WiFi.status() != WL_CONNECTED || WiFi.localIP() == IPAddress(0, 0, 0, 0)) {
     delay(250);
     Serial.print(".");
-    if (attempts > 10) {
+    if (attempts >= MAX_ATTEMPTS) {
       connected = false;
       break;
     }
@@ -182,6 +199,7 @@ void onDmxFrame(uint16_t universe_in, uint16_t length, uint8_t sequence, uint8_t
 
   in_frameCount++;
 
+  dmx_seq++;  // 書き込み開始（奇数）
   for (int i = 0; i < length; i++) {
     int index = i - (START_CH - 1);
     if (index >= 0 && index < USE_CH_VALUE) {
@@ -191,6 +209,7 @@ void onDmxFrame(uint16_t universe_in, uint16_t length, uint8_t sequence, uint8_t
   for (int i = 0; i < USE_CH_VALUE; i++) {
     display_ch_data[i] = light_ch_data[i];
   }
+  dmx_seq++;  // 書き込み完了（偶数）
   dmx_display_version++;
 }
 
@@ -241,9 +260,7 @@ void updateDmxDisplay() {
 }
 
 // ===== Strobe Timer (core1で呼ぶ) =====
-void updateStrobe() {
-  uint8_t strobe_val = light_ch_data[STROBE_CH - 1];
-
+void updateStrobe(uint8_t strobe_val) {
   if (strobe_val <= 10) {
     // Normal: 常時出力
     strobe_gate = true;
@@ -261,29 +278,41 @@ void updateStrobe() {
 void outDAC() {
   out_frameCount++;
 
-  updateStrobe();
+  // ----- 一貫したフレームをスナップショット（seqlock）-----
+  uint8_t local_data[USE_CH_VALUE];
+  uint32_t seq_before, seq_after;
+  do {
+    seq_before = dmx_seq;
+    for (int i = 0; i < USE_CH_VALUE; i++) {
+      local_data[i] = light_ch_data[i];
+    }
+    seq_after = dmx_seq;
+  } while ((seq_before & 1) || seq_before != seq_after);
 
-  uint8_t local_data[USE_CH_VALUE - 1];  // ch1~10のみ
-  for (int i = 0; i < USE_CH_VALUE - 1; i++) {
-    local_data[i] = light_ch_data[i];
-  }
+  updateStrobe(local_data[STROBE_CH - 1]);
 
+  // ----- 0..255 → 0..10000(=0..10V) を整数演算で算出 -----
+  uint16_t output_dac_data[USE_CH_VALUE - 1];  // ch1~10のみ
   for (int i = 0; i < USE_CH_VALUE - 1; i++) {
     output_dac_data[i] = strobe_gate
-                           ? (uint16_t)(local_data[i] * (10000.0 / 255.0))
+                           ? (uint16_t)((uint32_t)local_data[i] * 10000UL / 255UL)
                            : 0;
   }
 
-  dac_A.setDACOutVoltage(output_dac_data[0], 0);
-  dac_A.setDACOutVoltage(output_dac_data[1], 1);
-  dac_B.setDACOutVoltage(output_dac_data[2], 0);
-  dac_B.setDACOutVoltage(output_dac_data[3], 1);
-  dac_C.setDACOutVoltage(output_dac_data[4], 0);
-  dac_C.setDACOutVoltage(output_dac_data[5], 1);
-  dac_D.setDACOutVoltage(output_dac_data[6], 0);
-  dac_D.setDACOutVoltage(output_dac_data[7], 1);
-  dac_E.setDACOutVoltage(output_dac_data[8], 0);
-  dac_E.setDACOutVoltage(output_dac_data[9], 1);
+  // ----- 変化したチャンネルだけ I2C 書き込み -----
+  for (int i = 0; i < DAC_COUNT; i++) {
+    uint8_t a = i * 2;
+    uint8_t b = i * 2 + 1;
+    if (!dac_output_primed || output_dac_data[a] != last_output_dac_data[a]) {
+      dacs[i]->setDACOutVoltage(output_dac_data[a], 0);
+      last_output_dac_data[a] = output_dac_data[a];
+    }
+    if (!dac_output_primed || output_dac_data[b] != last_output_dac_data[b]) {
+      dacs[i]->setDACOutVoltage(output_dac_data[b], 1);
+      last_output_dac_data[b] = output_dac_data[b];
+    }
+  }
+  dac_output_primed = true;
 }
 
 void updateInfo() {
@@ -292,12 +321,16 @@ void updateInfo() {
   display_A.print("Wifi: ");
   display_A.println(SSID);
   display_A.print("IP: ");
-  display_A.println(WiFi.localIP());
+  if (WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0)) {
+    display_A.println(WiFi.localIP());
+  } else {
+    display_A.println("disconnected");
+  }
   display_A.println();
   display_A.print("DMX Univ: ");
   display_A.println(UNIVERSE);
-  display_A.print("DMX Ch: ");
-  display_A.println(USE_CH_VALUE);
+  // display_A.print("DMX Ch: ");
+  // display_A.println(USE_CH_VALUE);
   display_A.println();
   display_A.print("IN FPS: ");
   display_A.println(in_fps);
@@ -311,9 +344,11 @@ void updateInfo() {
 void setup() {
   Serial.begin(115200);
   Wire.begin();
-  Wire1.setSDA(2);
-  Wire1.setSCL(3);
+  Wire.setClock(I2C_CLOCK);
+  Wire1.setSDA(I2C1_SDA);
+  Wire1.setSCL(I2C1_SCL);
   Wire1.begin();
+  Wire1.setClock(I2C_CLOCK);
 
   if (!display_A.begin(SSD1306_SWITCHCAPVCC, OLED_A_ADDRESS) || !display_B.begin(SSD1306_SWITCHCAPVCC, OLED_B_ADDRESS)) {
     while (true) {}
@@ -329,24 +364,44 @@ void setup() {
   display_B.display();
 
   configurateDAC();
-  delay(1000);
-  while (!connectToWifi()) {}
+
+  // ステーションモードにし、Art-Net(UDP ブロードキャスト)を取りこぼさないよう
+  // 省電力を無効化する（どちらも WiFi.begin の前に設定する必要がある）
+  WiFi.mode(WIFI_STA);
+  WiFi.noLowPowerMode();
+  // WiFi がつながる（有効な IP を取得する）まで起動を待つ
+  while (!connectToWifi()) {
+    appendStartupLog("Retrying WiFi...");
+  }
 
   artnet.setArtDmxCallback(onDmxFrame);
   artnet.begin();
 }
 
 void loop() {
-  // core0: ArtNet受信 + FPSカウント
-  artnet.read();
-  updateDmxDisplay();
+  // core0: ArtNet受信 + 表示 + FPSカウント
+  // 受信キューに溜まったフレームを毎回すべて処理し、最新フレームへ追いつかせる。
+  // 1回だけ read() すると OLED 描画でブロックした隙に溜まったパケットが
+  // 消化しきれず、表示・出力ともに遅延(backlog)が蓄積していく。
+  while (artnet.read() != 0) {
+  }
 
   unsigned long now = millis();
+
+  // 値表示 OLED は最大 10Hz に間引く（毎フレーム描画すると受信を妨げるため）
+  static unsigned long lastDmxDisplay = 0;
+  if (now - lastDmxDisplay >= 100) {
+    updateDmxDisplay();
+    lastDmxDisplay = now;
+  }
+
   if (now - lastFpsTime >= 1000) {
-    in_fps = in_frameCount;
-    out_fps = out_frameCount;
-    in_frameCount = 0;
-    out_frameCount = 0;
+    uint32_t in_now = in_frameCount;
+    uint32_t out_now = out_frameCount;
+    in_fps = (int)(in_now - last_in_frameCount);
+    out_fps = (int)(out_now - last_out_frameCount);
+    last_in_frameCount = in_now;
+    last_out_frameCount = out_now;
     lastFpsTime = now;
     updateInfo();
   }
@@ -359,5 +414,5 @@ void setup1() {
 
 void loop1() {
   outDAC();
-  delay(10);  // ~100Hz出力サイクル
+  delay(1);  // ~1kHz: ストロボの時間分解能を上げる（I2Cは差分書き込みで抑制）
 }
