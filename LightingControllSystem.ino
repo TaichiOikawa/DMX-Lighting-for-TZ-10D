@@ -83,6 +83,19 @@ volatile bool g_sta_connected = false;  // ルーターに STA 接続できて�
 volatile bool g_ap_active = false;      // 設定用 AP が起動中か
 IPAddress g_ap_ip;
 
+// ===== 設定モード切替ボタン =====
+// GND との間にモーメンタリスイッチを入れる（内部プルアップ、押下で LOW）。
+// GP2/GP3 は Wire1、GP4/GP5 は Wire が使うので避けること。
+#define AP_BUTTON_PIN 15
+#define AP_BUTTON_DEBOUNCE_MS 40
+#define AP_ARM_TIMEOUT_MS 5000  // 1 回目の押下からこの時間で「もう一度」待ちを解除
+
+volatile bool g_ap_arm_prompt = false;  // 「もう一度押すと設定モード」表示中
+
+// core1 に即時再描画を要求するカウンタ。ボタン操作の反応が 1Hz 待ちに
+// ならないよう、状態が変わったら core0 がこれを進める。
+volatile uint32_t g_info_version = 0;
+
 // ===== Strobe =====
 volatile bool strobe_gate = true;  // true=出力ON, false=出力OFF
 volatile uint32_t dmx_display_version = 0;
@@ -295,6 +308,7 @@ volatile uint32_t g_ap_stop_at = 0;  // 0 = 予約なし
 
 bool startSetupAp() {
   g_ap_stop_at = 0;
+  g_ap_arm_prompt = false;  // Web 経由で起動したときも確認画面を残さない
   g_ap_idle_since = millis();
   if (g_ap_active) return true;
 
@@ -304,6 +318,7 @@ bool startSetupAp() {
   }
   g_ap_ip = WiFi.softAPIP();
   g_ap_active = true;
+  g_info_version++;  // Web 経由で起動した場合も OLED を即座に切り替える
   Serial.print("Setup AP started: ");
   Serial.println(g_ap_ip);
   return true;
@@ -316,6 +331,7 @@ void stopSetupAp() {
   WiFi.softAPdisconnect();
   g_ap_active = false;
   g_ap_ip = IPAddress(0, 0, 0, 0);
+  g_info_version++;
   Serial.println("Setup AP stopped");
 }
 
@@ -341,6 +357,55 @@ void serviceSetupAp() {
   }
   if ((uint32_t)(now - g_ap_idle_since) >= SETUP_AP_IDLE_TIMEOUT_MS) {
     stopSetupAp();
+  }
+}
+
+// ===== 設定モード切替ボタン（core0） =====
+// AP 停止中: 1 回目の押下で「もう一度押すと設定モード」を表示し、
+//            AP_ARM_TIMEOUT_MS 以内の 2 回目で AP を起動する。
+//            誤爆で本番中に電波を占有しないよう 2 度押しにしている。
+// AP 起動中: 1 回の押下で AP を停止する。
+static uint32_t ap_arm_at = 0;
+static uint8_t btn_stable = HIGH;
+static uint8_t btn_last_read = HIGH;
+static uint32_t btn_last_change = 0;
+
+void onApButtonPressed() {
+  if (g_ap_active) {
+    // フォールバック AP は唯一の入口なので落とさない
+    if (!g_sta_connected) return;
+    g_ap_arm_prompt = false;
+    stopSetupAp();
+    g_info_version++;
+    return;
+  }
+
+  if (!g_ap_arm_prompt) {
+    g_ap_arm_prompt = true;
+    ap_arm_at = millis();
+  } else {
+    g_ap_arm_prompt = false;
+    startSetupAp();  // AP 起動は数百 ms かかる（明示操作なので許容）
+  }
+  g_info_version++;
+}
+
+void serviceApButton() {
+  uint32_t now = millis();
+
+  uint8_t level = digitalRead(AP_BUTTON_PIN);
+  if (level != btn_last_read) {
+    btn_last_read = level;
+    btn_last_change = now;
+  } else if (level != btn_stable && (now - btn_last_change) >= AP_BUTTON_DEBOUNCE_MS) {
+    btn_stable = level;
+    if (btn_stable == LOW) onApButtonPressed();  // 押下エッジのみ拾う
+  }
+
+  // 2 回目が来なければ「もう一度」待ちを解除
+  if (g_ap_arm_prompt && (uint32_t)(now - ap_arm_at) >= AP_ARM_TIMEOUT_MS) {
+    g_ap_arm_prompt = false;
+    g_info_version++;
   }
 }
 
@@ -491,33 +556,62 @@ void outDAC() {
   dac_output_primed = true;
 }
 
+// ボタン 1 回目の押下で出す確認画面
+void renderApPrompt() {
+  display_A.clearDisplay();
+  display_A.setCursor(0, 0);
+  display_A.println("** SETUP MODE? **");
+  display_A.println();
+  display_A.println("Press button again");
+  display_A.println("to start setup AP.");
+  display_A.println();
+  display_A.println("(cancels in 5s)");
+  display_A.display();
+}
+
+// 設定用 AP 起動中の専用画面。接続に必要な情報だけを大きく出す。
+void renderApInfo() {
+  display_A.clearDisplay();
+  display_A.setCursor(0, 0);
+  display_A.println("** SETUP MODE **");
+  display_A.print("SSID:");
+  display_A.println(AP_SSID);
+  display_A.print("PASS:");
+  display_A.println(AP_PASSWORD);
+  display_A.print("IP:  ");
+  display_A.println(g_ap_ip);
+  display_A.println();
+  display_A.print("Univ:");
+  display_A.print(g_universe);
+  display_A.print(" Start:");
+  display_A.println(g_start_ch);
+  // フォールバック AP はボタンでは解除できない（唯一の入口のため）
+  display_A.println(g_sta_connected ? "Btn=exit setup" : "WiFi NG - AP only");
+  display_A.display();
+}
+
 void updateInfo() {
+  if (g_ap_arm_prompt) {
+    renderApPrompt();
+    return;
+  }
+  if (g_ap_active) {
+    renderApInfo();
+    return;
+  }
+
   display_A.clearDisplay();
   display_A.setCursor(0, 0);
   // WiFi / IP。値はすべて core0 がキャッシュしたもので、WiFi API は直接呼ばない
-  if (g_sta_connected) {
-    display_A.print("Wifi: ");
-    display_A.println(g_config.ssid);
-    display_A.print("IP: ");
-    if (g_local_ip != IPAddress(0, 0, 0, 0)) {
-      display_A.println(g_local_ip);
-    } else {
-      display_A.println("disconnected");
-    }
+  display_A.print("Wifi: ");
+  display_A.println(g_config.ssid);
+  display_A.print("IP: ");
+  if (g_sta_connected && g_local_ip != IPAddress(0, 0, 0, 0)) {
+    display_A.println(g_local_ip);
   } else {
-    display_A.println("Wifi: AP MODE");
-    display_A.print("SSID: ");
-    display_A.println(AP_SSID);
+    display_A.println("disconnected");
   }
-
-  // 設定用 AP が上がっている間はその IP を出す（AP+STA 同時運用中の案内）
-  if (g_ap_active) {
-    display_A.print("AP: ");
-    display_A.println(g_ap_ip);
-  } else {
-    display_A.println();
-  }
-
+  display_A.println();
   display_A.print("Univ:");
   display_A.print(g_universe);
   display_A.print(" Start:");
@@ -725,6 +819,7 @@ void setupWebServer() {
 // ===== Core0: WiFi / ArtNet =====
 void setup() {
   Serial.begin(115200);
+  pinMode(AP_BUTTON_PIN, INPUT_PULLUP);  // 設定モード切替ボタン（押下で LOW）
   Wire.begin();
   Wire.setClock(I2C_CLOCK);
   Wire1.setSDA(I2C1_SDA);
@@ -806,7 +901,8 @@ void loop() {
   // Art-Net より後に置く。非ブロッキングなのでクライアントが居なければ即 return
   server.handleClient();
 
-  serviceSetupAp();  // 設定用 AP の遅延停止 / 無操作タイムアウト
+  serviceApButton();  // 設定モード切替ボタン（デバウンス + 2 度押し判定）
+  serviceSetupAp();   // 設定用 AP の遅延停止 / 無操作タイムアウト
 
   // 予約された再起動（HTTP レスポンスを送り切る猶予を置いてから実行）
   if (g_reboot_at != 0 && (int32_t)(millis() - g_reboot_at) >= 0) {
@@ -845,9 +941,14 @@ void loop1() {
     lastDmxDisplay = now;
   }
 
+  // 情報表示は 1Hz。ただしボタン操作や AP の起動 / 停止で core0 が
+  // g_info_version を進めたら即座に描き直す（1 秒待たせると反応が鈍く見える）。
   static unsigned long lastInfoDisplay = 0;
-  if (now - lastInfoDisplay >= 1000) {  // 情報表示 1Hz
+  static uint32_t lastInfoVersion = 0;
+  uint32_t info_version = g_info_version;
+  if (now - lastInfoDisplay >= 1000 || info_version != lastInfoVersion) {
     updateInfo();
+    lastInfoVersion = info_version;
     lastInfoDisplay = now;
   }
 

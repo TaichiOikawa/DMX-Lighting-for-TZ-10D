@@ -82,7 +82,7 @@ button:disabled{opacity:.5;cursor:default}
 
 <script>
 var $=function(s){return document.querySelector(s)};
-var editing=null, apActive=false;
+var apActive=false, primed=false;
 
 function post(url,data,el,okMsg){
   var m=$(el); m.className='msg'; m.textContent='送信中...';
@@ -91,8 +91,9 @@ function post(url,data,el,okMsg){
     .then(function(res){
       m.className='msg '+(res.ok?'ok':'err');
       m.textContent=res.ok?(okMsg||'保存しました'):(res.j.error||'エラー');
+      return res.ok;
     })
-    .catch(function(){ m.className='msg err'; m.textContent='通信に失敗しました'; });
+    .catch(function(){ m.className='msg err'; m.textContent='通信に失敗しました'; return false; });
 }
 
 function bars(d){
@@ -125,8 +126,14 @@ function render(d){
   $('#s_in').textContent=d.in_fps;
   $('#s_out').textContent=d.out_fps;
   bars(d);
-  if(editing!=='start') $('#fdmx').start.value=d.start;
-  if(editing!=='ssid') $('#fwifi').ssid.value=d.ssid;
+  // 入力欄は初回ポーリング時だけ現在値を流し込む。以降は 0.5 秒ごとの
+  // ポーリングで上書きしない（入力途中の文字とカーソル位置が消えるため）。
+  // 保存に成功したときだけ primed を戻して再同期する。
+  if(!primed){
+    primed=true;
+    $('#fdmx').start.value=d.start;
+    $('#fwifi').ssid.value=d.ssid;
+  }
   apActive=d.ap;
   $('#apstate').textContent=d.ap?('起動中 — http://'+d.ap_ip+'/  SSID: '+d.ap_ssid):'停止中';
   $('#apon').disabled=d.ap; $('#apoff').disabled=!d.ap;
@@ -140,12 +147,10 @@ function poll(){
     .then(function(){ setTimeout(poll,500) });
 }
 
-document.addEventListener('focusin',function(e){ editing=e.target.name||null; });
-document.addEventListener('focusout',function(){ setTimeout(function(){editing=null},50); });
-
 $('#fdmx').addEventListener('submit',function(e){
   e.preventDefault();
-  post('/api/dmx','start='+encodeURIComponent(this.start.value),'#mdmx','保存しました（即時反映）');
+  post('/api/dmx','start='+encodeURIComponent(this.start.value),'#mdmx','保存しました（即時反映）')
+    .then(function(ok){ if(ok) primed=false; });
 });
 $('#fwifi').addEventListener('submit',function(e){
   e.preventDefault();
