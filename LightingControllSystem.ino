@@ -274,6 +274,73 @@ bool connectToWifi(void) {
   return connected;
 }
 
+// ===== 設定用アクセスポイント =====
+// STA 接続中に softAP() を呼ぶと、コアが AP_STA 同時モードに切り替える
+// （WiFiClass.cpp の beginAP() が _wifiHWInitted && WIFI_STA を見て判定）。
+// AP の IP は同時モードで 192.168.4.1、AP 単独（フォールバック）で 192.168.42.1。
+//
+// 注意: CYW43439 はシングルラジオなので AP のチャンネルは STA 側に固定され、
+// ビーコン送信と AP クライアント応対の分だけ Art-Net の受信ジッタが増える。
+// また NAT / IP フォワーディングは無効なので、AP に繋いだ端末から
+// ルーター側 LAN やインターネットには抜けられない（設定用途専用）。
+#define WIFI_MAX_ATTEMPTS 3               // 起動時の STA 接続試行回数
+#define SETUP_AP_IDLE_TIMEOUT_MS 600000UL // AP に誰も繋いでいない状態が続いたら自動停止
+#define AP_STOP_DELAY_MS 1000             // 停止要求元へレスポンスを返す猶予
+
+volatile uint32_t g_ap_idle_since = 0;
+volatile uint32_t g_ap_stop_at = 0;  // 0 = 予約なし
+
+bool startSetupAp() {
+  g_ap_stop_at = 0;
+  g_ap_idle_since = millis();
+  if (g_ap_active) return true;
+
+  if (!WiFi.softAP(AP_SSID, AP_PASSWORD)) {
+    Serial.println("softAP failed");
+    return false;
+  }
+  g_ap_ip = WiFi.softAPIP();
+  g_ap_active = true;
+  Serial.print("Setup AP started: ");
+  Serial.println(g_ap_ip);
+  return true;
+}
+
+void stopSetupAp() {
+  g_ap_stop_at = 0;
+  if (!g_ap_active) return;
+
+  WiFi.softAPdisconnect();
+  g_ap_active = false;
+  g_ap_ip = IPAddress(0, 0, 0, 0);
+  Serial.println("Setup AP stopped");
+}
+
+// AP に誰も繋いでいない時間が続いたら自動で落とす（本番中に電波を占有しないため）。
+// STA が繋がっていない＝フォールバック AP のときは唯一の入口なので絶対に落とさない。
+void serviceSetupAp() {
+  uint32_t now = millis();
+
+  if (g_ap_stop_at != 0 && (int32_t)(now - g_ap_stop_at) >= 0) {
+    stopSetupAp();
+    return;
+  }
+
+  if (!g_ap_active || !g_sta_connected) return;
+
+  static uint32_t last_check = 0;
+  if (now - last_check < 1000) return;  // cyw43 への問い合わせは 1Hz に抑える
+  last_check = now;
+
+  if (WiFi.softAPgetStationNum() > 0) {
+    g_ap_idle_since = now;
+    return;
+  }
+  if ((uint32_t)(now - g_ap_idle_since) >= SETUP_AP_IDLE_TIMEOUT_MS) {
+    stopSetupAp();
+  }
+}
+
 // ===== Setup DAC =====
 void configurateDAC() {
   appendStartupLog("DAC setup...");
@@ -584,6 +651,37 @@ void handleSetWifi() {
   g_reboot_at = millis() + REBOOT_DELAY_MS;
 }
 
+// 設定用 AP の起動 / 停止。停止は AP 経由で操作している端末にレスポンスを
+// 返しきれるよう、少し遅らせて実行する。
+void handleSetAp() {
+  if (!server.hasArg("enable")) {
+    sendJsonError(400, "enable is required");
+    return;
+  }
+  bool enable = server.arg("enable").toInt() != 0;
+
+  if (enable) {
+    if (!startSetupAp()) {
+      sendJsonError(500, "failed to start AP");
+      return;
+    }
+  } else {
+    if (!g_sta_connected) {
+      // フォールバック AP は唯一の入口なので停止させない
+      sendJsonError(409, "cannot stop AP while not connected to a router");
+      return;
+    }
+    if (g_ap_active) g_ap_stop_at = millis() + AP_STOP_DELAY_MS;
+  }
+
+  char ip_str[16];
+  ipToStr(g_ap_ip, ip_str, sizeof(ip_str));
+  char buf[96];
+  snprintf(buf, sizeof(buf), "{\"ok\":true,\"ap\":%s,\"ap_ip\":\"%s\"}",
+           enable ? "true" : "false", ip_str);
+  server.send(200, "application/json", buf);
+}
+
 void handleReboot() {
   server.send(200, "application/json", "{\"ok\":true,\"reboot\":true}");
   g_reboot_at = millis() + REBOOT_DELAY_MS;
@@ -598,6 +696,7 @@ void setupWebServer() {
   server.on("/api/status", HTTP_GET, handleStatus);
   server.on("/api/dmx", HTTP_POST, handleSetDmx);
   server.on("/api/wifi", HTTP_POST, handleSetWifi);
+  server.on("/api/ap", HTTP_POST, handleSetAp);
   server.on("/api/reboot", HTTP_POST, handleReboot);
   server.onNotFound(handleNotFound);
   server.enableDelay(false);  // 未接続時の delay(1) を無効化（loop の周期を落とさない）
@@ -639,12 +738,30 @@ void setup() {
   // 省電力を無効化する（どちらも WiFi.begin の前に設定する必要がある）
   WiFi.mode(WIFI_STA);
   WiFi.noLowPowerMode();
-  // WiFi がつながる（有効な IP を取得する）まで起動を待つ
-  while (!connectToWifi()) {
-    appendStartupLog("Retrying WiFi...");
+  // STA 接続を数回試し、駄目なら設定用 AP にフォールバックして起動を続ける。
+  // 無限リトライにすると、間違った SSID を保存した時点で復旧手段が無くなる。
+  bool sta_ok = false;
+  for (uint8_t attempt = 0; attempt < WIFI_MAX_ATTEMPTS; ++attempt) {
+    if (connectToWifi()) {
+      sta_ok = true;
+      break;
+    }
+    if (attempt + 1 < WIFI_MAX_ATTEMPTS) appendStartupLog("Retrying WiFi...");
   }
-  g_local_ip = WiFi.localIP();  // core1 表示用にキャッシュ（以降 WiFi は core0 専有）
-  g_sta_connected = true;
+
+  if (sta_ok) {
+    g_local_ip = WiFi.localIP();  // core1 表示用にキャッシュ（以降 WiFi は core0 専有）
+    g_sta_connected = true;
+  } else {
+    appendStartupLog("AP fallback:");
+    if (startSetupAp()) {
+      appendStartupLog(AP_SSID);
+      String ap_ip_text = g_ap_ip.toString();
+      appendStartupLog(ap_ip_text.c_str());
+    } else {
+      appendStartupLog("AP start FAILED.");
+    }
+  }
 
   artnet.setArtDmxCallback(onDmxFrame);
   artnet.begin();
@@ -669,6 +786,8 @@ void loop() {
 
   // Art-Net より後に置く。非ブロッキングなのでクライアントが居なければ即 return
   server.handleClient();
+
+  serviceSetupAp();  // 設定用 AP の遅延停止 / 無操作タイムアウト
 
   // 予約された再起動（HTTP レスポンスを送り切る猶予を置いてから実行）
   if (g_reboot_at != 0 && (int32_t)(millis() - g_reboot_at) >= 0) {
