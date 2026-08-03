@@ -519,6 +519,31 @@ void handleStatus() {
   server.send(200, "application/json", buf);
 }
 
+// 開始アドレスの変更。再起動なしで即時反映し、EEPROM にも保存する。
+void handleSetDmx() {
+  if (!server.hasArg("start")) {
+    sendJsonError(400, "start is required");
+    return;
+  }
+
+  long start = server.arg("start").toInt();
+  if (start < 1 || start > MAX_START_CH) {
+    char msg[64];
+    snprintf(msg, sizeof(msg), "start must be 1-%d", MAX_START_CH);
+    sendJsonError(400, msg);
+    return;
+  }
+
+  applyStartCh((uint16_t)start);  // 保存が失敗しても動作には反映させる
+  g_config.start_ch = (uint16_t)start;
+
+  if (!saveConfig()) {
+    sendJsonError(500, "eeprom write failed");
+    return;
+  }
+  server.send(200, "application/json", "{\"ok\":true}");
+}
+
 void handleNotFound() {
   sendJsonError(404, "not found");
 }
@@ -526,6 +551,7 @@ void handleNotFound() {
 void setupWebServer() {
   server.on("/", HTTP_GET, handleRoot);
   server.on("/api/status", HTTP_GET, handleStatus);
+  server.on("/api/dmx", HTTP_POST, handleSetDmx);
   server.onNotFound(handleNotFound);
   server.enableDelay(false);  // 未接続時の delay(1) を無効化（loop の周期を落とさない）
   server.begin();
