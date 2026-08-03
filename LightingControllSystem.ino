@@ -451,6 +451,10 @@ void updateInfo() {
 // ただし enableDelay(false) を必ず設定すること（既定では未接続時に delay(1) が入る）。
 WebServer server(80);
 
+// 再起動の予約。HTTP レスポンスを送り切ってから loop で実行する
+#define REBOOT_DELAY_MS 1500
+volatile uint32_t g_reboot_at = 0;  // 0 = 予約なし
+
 static void ipToStr(const IPAddress& ip, char* out, size_t len) {
   snprintf(out, len, "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
 }
@@ -544,6 +548,47 @@ void handleSetDmx() {
   server.send(200, "application/json", "{\"ok\":true}");
 }
 
+// WiFi 認証情報の変更。適用には再接続が必要なので保存後に再起動する。
+// パスワードは平文で受け取るが、GET では一切返さない（/api/status に含めない）。
+void handleSetWifi() {
+  if (!server.hasArg("ssid")) {
+    sendJsonError(400, "ssid is required");
+    return;
+  }
+
+  String ssid = server.arg("ssid");
+  String password = server.arg("password");  // 空欄は「変更しない」
+
+  if (ssid.length() == 0 || ssid.length() > sizeof(g_config.ssid) - 1) {
+    sendJsonError(400, "ssid must be 1-32 chars");
+    return;
+  }
+  if (password.length() > sizeof(g_config.password) - 1) {
+    sendJsonError(400, "password must be 63 chars or less");
+    return;
+  }
+
+  strncpy(g_config.ssid, ssid.c_str(), sizeof(g_config.ssid) - 1);
+  g_config.ssid[sizeof(g_config.ssid) - 1] = '\0';
+  if (password.length() > 0) {
+    strncpy(g_config.password, password.c_str(), sizeof(g_config.password) - 1);
+    g_config.password[sizeof(g_config.password) - 1] = '\0';
+  }
+
+  if (!saveConfig()) {
+    sendJsonError(500, "eeprom write failed");
+    return;
+  }
+
+  server.send(200, "application/json", "{\"ok\":true,\"reboot\":true}");
+  g_reboot_at = millis() + REBOOT_DELAY_MS;
+}
+
+void handleReboot() {
+  server.send(200, "application/json", "{\"ok\":true,\"reboot\":true}");
+  g_reboot_at = millis() + REBOOT_DELAY_MS;
+}
+
 void handleNotFound() {
   sendJsonError(404, "not found");
 }
@@ -552,6 +597,8 @@ void setupWebServer() {
   server.on("/", HTTP_GET, handleRoot);
   server.on("/api/status", HTTP_GET, handleStatus);
   server.on("/api/dmx", HTTP_POST, handleSetDmx);
+  server.on("/api/wifi", HTTP_POST, handleSetWifi);
+  server.on("/api/reboot", HTTP_POST, handleReboot);
   server.onNotFound(handleNotFound);
   server.enableDelay(false);  // 未接続時の delay(1) を無効化（loop の周期を落とさない）
   server.begin();
@@ -622,6 +669,11 @@ void loop() {
 
   // Art-Net より後に置く。非ブロッキングなのでクライアントが居なければ即 return
   server.handleClient();
+
+  // 予約された再起動（HTTP レスポンスを送り切る猶予を置いてから実行）
+  if (g_reboot_at != 0 && (int32_t)(millis() - g_reboot_at) >= 0) {
+    rp2040.reboot();
+  }
 
   unsigned long now = millis();
   if (now - lastFpsTime >= 1000) {
