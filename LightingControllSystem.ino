@@ -1,5 +1,6 @@
 #include <WiFi.h>
 #include <Wire.h>
+#include <EEPROM.h>
 #include <ArtnetWifi.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
@@ -7,7 +8,8 @@
 #include "secrets.h"
 
 // ===== WiFi =====
-// SSID / PASSWORD は secrets.h で定義する（リポジトリには含めない）
+// SSID / PASSWORD は secrets.h で定義する（リポジトリには含めない）。
+// これらは「工場出荷値」で、EEPROM に有効な設定があればそちらが優先される。
 
 // ===== ArtNet =====
 ArtnetWifi artnet;
@@ -44,10 +46,18 @@ DFRobot_GP8403* dacs[] = {&dac_A, &dac_B, &dac_C, &dac_D, &dac_E};
 const uint8_t DAC_COUNT = 5;  // 各 DAC 2ch → 計 10 ライトチャンネル
 
 // ===== DMX Data =====
-#define UNIVERSE 0
-#define START_CH 1
+#define DEFAULT_UNIVERSE 0
+#define DEFAULT_START_CH 1
 #define USE_CH_VALUE 11
 #define STROBE_CH 11
+
+// 開始アドレスの上限：USE_CH_VALUE 分が 512ch に収まる範囲
+#define MAX_START_CH (512 - USE_CH_VALUE + 1)  // = 502
+
+// 実行時パラメータ。書き手は core0（Art-Net コールバック / Web ハンドラ）、
+// 読み手は core0 と core1（表示）。表示側は tearing 許容なので mutex は不要。
+volatile uint16_t g_universe = DEFAULT_UNIVERSE;
+volatile uint16_t g_start_ch = DEFAULT_START_CH;
 
 volatile uint8_t light_ch_data[USE_CH_VALUE];    // core0 専有（callback 書き / outDAC 読み）
 volatile uint8_t display_ch_data[USE_CH_VALUE];  // core0 書き → core1 表示（tearing 許容）
@@ -77,6 +87,93 @@ volatile int out_fps = 0;
 
 void updateInfo();
 void updateDmxDisplay();
+
+// ===== 設定の永続化（EEPROM エミュレーション / フラッシュ 1 セクタ） =====
+// EEPROM.commit() は noInterrupts() + rp2040.idleOtherCore() + flash erase を行うため、
+// 実行中は数十 ms 両コアが止まる。保存は設定変更時のみなので許容する。core0 からのみ呼ぶこと。
+#define CONFIG_MAGIC 0x3153434CUL  // "LCS1"
+#define CONFIG_VERSION 1
+#define EEPROM_SIZE 256
+
+struct AppConfig {
+  uint32_t magic;
+  uint16_t version;
+  uint16_t universe;
+  uint16_t start_ch;
+  char ssid[33];      // 32 文字 + NUL
+  char password[64];  // 63 文字 + NUL
+  uint32_t crc;       // 直前までのバイト列に対する CRC32
+};
+
+AppConfig g_config;
+
+static uint32_t crc32Buf(const uint8_t* data, size_t len) {
+  uint32_t crc = 0xFFFFFFFFUL;
+  for (size_t i = 0; i < len; ++i) {
+    crc ^= data[i];
+    for (uint8_t b = 0; b < 8; ++b) {
+      crc = (crc & 1) ? ((crc >> 1) ^ 0xEDB88320UL) : (crc >> 1);
+    }
+  }
+  return ~crc;
+}
+
+// crc メンバの手前までを対象にする。構造体は必ず memset 済みにして
+// パディングの不定値が CRC を揺らさないようにする。
+static uint32_t configCrc(const AppConfig& cfg) {
+  return crc32Buf((const uint8_t*)&cfg, offsetof(AppConfig, crc));
+}
+
+static bool isValidStartCh(uint16_t ch) {
+  return ch >= 1 && ch <= MAX_START_CH;
+}
+
+void setConfigDefaults(AppConfig& cfg) {
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.magic = CONFIG_MAGIC;
+  cfg.version = CONFIG_VERSION;
+  cfg.universe = DEFAULT_UNIVERSE;
+  cfg.start_ch = DEFAULT_START_CH;
+  strncpy(cfg.ssid, SSID, sizeof(cfg.ssid) - 1);
+  strncpy(cfg.password, PASSWORD, sizeof(cfg.password) - 1);
+}
+
+// 戻り値: true=EEPROM から復元, false=工場出荷値（secrets.h）を採用
+bool loadConfig() {
+  EEPROM.begin(EEPROM_SIZE);
+
+  AppConfig tmp;
+  EEPROM.get(0, tmp);
+  if (tmp.magic == CONFIG_MAGIC && tmp.version == CONFIG_VERSION && configCrc(tmp) == tmp.crc && isValidStartCh(tmp.start_ch)) {
+    tmp.ssid[sizeof(tmp.ssid) - 1] = '\0';
+    tmp.password[sizeof(tmp.password) - 1] = '\0';
+    g_config = tmp;
+    return true;
+  }
+
+  setConfigDefaults(g_config);
+  return false;
+}
+
+bool saveConfig() {
+  g_config.magic = CONFIG_MAGIC;
+  g_config.version = CONFIG_VERSION;
+  g_config.crc = configCrc(g_config);
+  EEPROM.put(0, g_config);
+  return EEPROM.commit();
+}
+
+// 開始アドレス変更を即時反映する。旧アドレスの残値が出力に残らないよう
+// 受信バッファをクリアし、DAC の差分書き込みキャッシュも無効化する。
+void applyStartCh(uint16_t start_ch) {
+  g_start_ch = start_ch;
+  for (int i = 0; i < USE_CH_VALUE; ++i) {
+    light_ch_data[i] = 0;
+    display_ch_data[i] = 0;
+  }
+  dac_output_primed = false;
+  dmx_display_version++;
+}
 
 const uint8_t STARTUP_LOG_ROWS = 6;
 const uint8_t STARTUP_LOG_COLS = 22;
@@ -132,7 +229,7 @@ bool connectToWifi(void) {
 
   appendStartupLog("WiFi Connecting...");
   Serial.print("WiFi Connecting...");
-  WiFi.begin(SSID, PASSWORD);
+  WiFi.begin(g_config.ssid, g_config.password);
 
   // アソシエーション完了かつ DHCP で有効な IP を取得するまで待つ（最大 ~15 秒）
   const int MAX_ATTEMPTS = 60;  // 250ms * 60
@@ -148,11 +245,11 @@ bool connectToWifi(void) {
 
   if (connected) {
     Serial.print("Connected to ");
-    Serial.println(SSID);
+    Serial.println(g_config.ssid);
     Serial.print("IP: ");
     Serial.println(IPAddress(WiFi.localIP()));
     appendStartupLog("Connected to ");
-    appendStartupLog(SSID);
+    appendStartupLog(g_config.ssid);
     appendStartupLog("IP: ");
     String ipText = IPAddress(WiFi.localIP()).toString();
     appendStartupLog(ipText.c_str());
@@ -197,12 +294,13 @@ void configurateDAC() {
 
 // ===== ArtNet Callback =====
 void onDmxFrame(uint16_t universe_in, uint16_t length, uint8_t sequence, uint8_t* data) {
-  if (universe_in != UNIVERSE) return;
+  if (universe_in != g_universe) return;
 
   in_frameCount++;
 
+  const int start_offset = (int)g_start_ch - 1;
   for (int i = 0; i < length; i++) {
-    int index = i - (START_CH - 1);
+    int index = i - start_offset;
     if (index >= 0 && index < USE_CH_VALUE) {
       light_ch_data[index] = data[i];
     }
@@ -224,6 +322,7 @@ void updateDmxDisplay() {
   for (int i = 0; i < USE_CH_VALUE; i++) {
     local_display_data[i] = display_ch_data[i];
   }
+  const uint16_t start_ch = g_start_ch;
 
   display_B.clearDisplay();
   display_B.setCursor(0, 0);
@@ -233,7 +332,7 @@ void updateDmxDisplay() {
     for (int col = 0; col < cols; col++) {
       int i = row + col;
       if (i < USE_CH_VALUE) {
-        int ch = START_CH + i;
+        int ch = start_ch + i;
         if (ch < 100) display_B.print(" ");
         if (ch < 10) display_B.print(" ");
         display_B.print(ch);
@@ -314,18 +413,17 @@ void updateInfo() {
   display_A.clearDisplay();
   display_A.setCursor(0, 0);
   display_A.print("Wifi: ");
-  display_A.println(SSID);
+  display_A.println(g_config.ssid);
   display_A.print("IP: ");
   if (g_local_ip != IPAddress(0, 0, 0, 0)) {
     display_A.println(g_local_ip);  // core0 がキャッシュした値（WiFi を直接呼ばない）
   } else {
     display_A.println("disconnected");
   }
-  display_A.println();
-  display_A.print("DMX Univ: ");
-  display_A.println(UNIVERSE);
-  // display_A.print("DMX Ch: ");
-  // display_A.println(USE_CH_VALUE);
+  display_A.print("Univ:");
+  display_A.print(g_universe);
+  display_A.print(" Start:");
+  display_A.println(g_start_ch);
   display_A.println();
   display_A.print("IN FPS: ");
   display_A.println(in_fps);
@@ -357,6 +455,12 @@ void setup() {
   display_B.setTextColor(SSD1306_WHITE);
   display_B.println("Waiting for DMX...");
   display_B.display();
+
+  // EEPROM に保存された設定を復元（無ければ secrets.h / #define の工場出荷値）
+  bool cfg_restored = loadConfig();
+  g_universe = g_config.universe;
+  g_start_ch = g_config.start_ch;
+  appendStartupLog(cfg_restored ? "Config: restored." : "Config: defaults.");
 
   configurateDAC();
 
