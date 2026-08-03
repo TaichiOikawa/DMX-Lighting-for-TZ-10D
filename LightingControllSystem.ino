@@ -277,7 +277,10 @@ bool connectToWifi(void) {
 // ===== 設定用アクセスポイント =====
 // STA 接続中に softAP() を呼ぶと、コアが AP_STA 同時モードに切り替える
 // （WiFiClass.cpp の beginAP() が _wifiHWInitted && WIFI_STA を見て判定）。
-// AP の IP は同時モードで 192.168.4.1、AP 単独（フォールバック）で 192.168.42.1。
+// アソシエーションに失敗した後も _wifiHWInitted は true のままなので、
+// フォールバック時も基本的に AP_STA 扱い（AP は 192.168.4.1、AP 単独なら
+// 192.168.42.1）。IP は決め打ちせず softAPIP() の値を使い、OLED と
+// ダッシュボードに出す。
 //
 // 注意: CYW43439 はシングルラジオなので AP のチャンネルは STA 側に固定され、
 // ビーコン送信と AP クライアント応対の分だけ Art-Net の受信ジッタが増える。
@@ -491,14 +494,30 @@ void outDAC() {
 void updateInfo() {
   display_A.clearDisplay();
   display_A.setCursor(0, 0);
-  display_A.print("Wifi: ");
-  display_A.println(g_config.ssid);
-  display_A.print("IP: ");
-  if (g_local_ip != IPAddress(0, 0, 0, 0)) {
-    display_A.println(g_local_ip);  // core0 がキャッシュした値（WiFi を直接呼ばない）
+  // WiFi / IP。値はすべて core0 がキャッシュしたもので、WiFi API は直接呼ばない
+  if (g_sta_connected) {
+    display_A.print("Wifi: ");
+    display_A.println(g_config.ssid);
+    display_A.print("IP: ");
+    if (g_local_ip != IPAddress(0, 0, 0, 0)) {
+      display_A.println(g_local_ip);
+    } else {
+      display_A.println("disconnected");
+    }
   } else {
-    display_A.println("disconnected");
+    display_A.println("Wifi: AP MODE");
+    display_A.print("SSID: ");
+    display_A.println(AP_SSID);
   }
+
+  // 設定用 AP が上がっている間はその IP を出す（AP+STA 同時運用中の案内）
+  if (g_ap_active) {
+    display_A.print("AP: ");
+    display_A.println(g_ap_ip);
+  } else {
+    display_A.println();
+  }
+
   display_A.print("Univ:");
   display_A.print(g_universe);
   display_A.print(" Start:");
