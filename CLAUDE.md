@@ -22,27 +22,29 @@ Required libraries (Library Manager): `ArtnetWifi`, `Adafruit GFX`, `Adafruit SS
 
 ## Architecture
 
-**Dual-core split (cooperative, no locks):**
-- **Core 0** (`setup`/`loop`): WiFi connect, Art-Net receive (`artnet.read()`), per-second FPS calc, and both OLED updates.
-- **Core 1** (`setup1`/`loop1`): DAC output only, `outDAC()` on a ~100 Hz cycle (`delay(10)`).
+**Dual-core split — responsibilities are chosen to keep Art-Net reception jitter-free:**
+- **Core 0** (`setup`/`loop`): WiFi connect, Art-Net receive, DAC output (`outDAC()`), strobe, and per-second FPS calc. The loop **drains the whole UDP queue every iteration** (`while (artnet.read())`) and never blocks — no OLED, no `delay`. This matters because the arduino-pico UDP receive queue is only ~4 packets deep (`UdpContext.h` `rxBufMaxDepth = 4`) and silently drops overflow; any long block here loses Art-Net frames irrecoverably.
+- **Core 1** (`setup1`/`loop1`): **OLED rendering only** — `updateInfo()` (display_A, 1 Hz) and `updateDmxDisplay()` (display_B, ~5 Hz). A full SSD1306 frame is ~23 ms over I2C, but blocking here is harmless because it is off the reception core.
 
-**Cross-core data flow** — shared state is plain `volatile` globals, no mutex:
-- `light_ch_data[]` — latest DMX values, written in the Art-Net callback (core 0), read by `outDAC()` (core 1).
-- `strobe_gate` — on/off gate computed by `updateStrobe()` (core 1).
-- `dmx_display_version` / `last_display_version` — a version counter is the signal that core 0 uses to redraw the value OLED only when DMX actually changed (`updateDmxDisplay()`).
+**Cross-core data flow** — plain `volatile` globals, no mutex:
+- `light_ch_data[]` — latest DMX values; written in the Art-Net callback and read by `outDAC()`, **both on core 0** (so no cross-core race; the old seqlock was removed).
+- `display_ch_data[]` / `dmx_display_version` — core 0 writes, core 1 reads to redraw the value OLED only when DMX changed. Display tolerates tearing.
+- `g_render_enabled` — core 0 sets it `true` at the end of `setup()`; core 1 must not touch `Wire1`/OLED until then (avoids a startup-log collision while core 0 still owns `Wire1`).
+- `g_local_ip` — core 0 caches `WiFi.localIP()` after connect; core 1 reads this for the display instead of calling WiFi APIs (WiFi is core-0-owned).
 
 **Channel map (1-based DMX, `START_CH=1`, `USE_CH_VALUE=11`):**
 - Ch 1–10 → light levels. Each scaled `value * 10000/255` into a DAC count (0–10000 = 0–10V) and written across DACs A–E (two channels each, in order).
 - Ch 11 (`STROBE_CH`) → strobe. `<=10` means always-on; `11→255` maps to a toggle period of `1000ms→40ms` (~1–25 Hz). When the gate is off, all light outputs are forced to 0.
 
-**Two I2C buses (intentional):**
-- `Wire` (default pins): the five GP8403 DACs at `0x58`–`0x5c`.
-- `Wire1` (SDA=GP2, SCL=GP3): the two SSD1306 OLEDs at `0x3c` (`display_A`, status) and `0x3d` (`display_B`, DMX values).
+**Two I2C buses (each owned by one core after `setup()`, so no cross-core bus contention):**
+- `Wire` (default pins) — the five GP8403 DACs at `0x58`–`0x5c`, driven by **core 0**. Clocked at 400 kHz (`I2C_CLOCK`).
+- `Wire1` (SDA=GP2, SCL=GP3) — the two SSD1306 OLEDs at `0x3c` (`display_A`, status) and `0x3d` (`display_B`, DMX values), driven by **core 1**. Also 400 kHz. During `setup()` core 0 uses `Wire1` for the boot log; the `g_render_enabled` handoff prevents overlap.
 
 **Startup UX:** `appendStartupLog()`/`renderStartupLog()` maintain a scrolling 6-line boot log on `display_A`. DAC init retries up to 10× (`initDacDevice`); a failed DAC is logged and skipped, not fatal. WiFi connect blocks the boot (`while (!connectToWifi())`) — the device will not proceed without WiFi.
 
 ## Conventions
 
-- WiFi SSID/PASSWORD and the Art-Net `UNIVERSE` are hardcoded constants at the top of the file — change them there.
+- WiFi `SSID`/`PASSWORD` live in `secrets.h` (git-ignored; copy from `secrets.h.example`). The Art-Net `UNIVERSE` and channel layout are `#define`s at the top of the `.ino`.
 - Comments and log strings mix Japanese and English; match the surrounding style when editing.
 - OLED log lines are clipped to `STARTUP_LOG_COLS` (22 chars).
+- WiFi power-save is disabled (`WiFi.noLowPowerMode()`) before connect — required so Art-Net UDP broadcasts are not dropped during modem sleep. WiFi APIs are called from core 0 only.

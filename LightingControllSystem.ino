@@ -49,15 +49,17 @@ const uint8_t DAC_COUNT = 5;  // 各 DAC 2ch → 計 10 ライトチャンネル
 #define USE_CH_VALUE 11
 #define STROBE_CH 11
 
-volatile uint8_t light_ch_data[USE_CH_VALUE];
-uint8_t display_ch_data[USE_CH_VALUE];
+volatile uint8_t light_ch_data[USE_CH_VALUE];    // core0 専有（callback 書き / outDAC 読み）
+volatile uint8_t display_ch_data[USE_CH_VALUE];  // core0 書き → core1 表示（tearing 許容）
 
-// コア間のフレーム一貫性用 seqlock（奇数=書き込み中）
-volatile uint32_t dmx_seq = 0;
-
-// DAC 差分書き込み用：前回出力した値を保持
+// DAC 差分書き込み用：前回出力した値を保持（core0）
 uint16_t last_output_dac_data[USE_CH_VALUE - 1];
 bool dac_output_primed = false;
+
+// core1 の OLED 描画可否。core0 の setup() 完了後に true 化（起動時の Wire1 競合回避）
+volatile bool g_render_enabled = false;
+// 接続後に core0 がキャッシュした IP。core1 は WiFi を直接呼ばずこれを読む
+IPAddress g_local_ip;
 
 // ===== Strobe =====
 volatile bool strobe_gate = true;  // true=出力ON, false=出力OFF
@@ -70,8 +72,8 @@ volatile uint32_t in_frameCount = 0;
 volatile uint32_t out_frameCount = 0;
 uint32_t last_in_frameCount = 0;
 uint32_t last_out_frameCount = 0;
-int in_fps = 0;
-int out_fps = 0;
+volatile int in_fps = 0;
+volatile int out_fps = 0;
 
 void updateInfo();
 void updateDmxDisplay();
@@ -199,7 +201,6 @@ void onDmxFrame(uint16_t universe_in, uint16_t length, uint8_t sequence, uint8_t
 
   in_frameCount++;
 
-  dmx_seq++;  // 書き込み開始（奇数）
   for (int i = 0; i < length; i++) {
     int index = i - (START_CH - 1);
     if (index >= 0 && index < USE_CH_VALUE) {
@@ -209,7 +210,6 @@ void onDmxFrame(uint16_t universe_in, uint16_t length, uint8_t sequence, uint8_t
   for (int i = 0; i < USE_CH_VALUE; i++) {
     display_ch_data[i] = light_ch_data[i];
   }
-  dmx_seq++;  // 書き込み完了（偶数）
   dmx_display_version++;
 }
 
@@ -259,7 +259,7 @@ void updateDmxDisplay() {
   last_display_version = current_version;
 }
 
-// ===== Strobe Timer (core1で呼ぶ) =====
+// ===== Strobe Timer (core0 の outDAC から呼ぶ) =====
 void updateStrobe(uint8_t strobe_val) {
   if (strobe_val <= 10) {
     // Normal: 常時出力
@@ -278,16 +278,11 @@ void updateStrobe(uint8_t strobe_val) {
 void outDAC() {
   out_frameCount++;
 
-  // ----- 一貫したフレームをスナップショット（seqlock）-----
+  // 受信(onDmxFrame)と同一コア(core0)なので light_ch_data を直接コピーで安全
   uint8_t local_data[USE_CH_VALUE];
-  uint32_t seq_before, seq_after;
-  do {
-    seq_before = dmx_seq;
-    for (int i = 0; i < USE_CH_VALUE; i++) {
-      local_data[i] = light_ch_data[i];
-    }
-    seq_after = dmx_seq;
-  } while ((seq_before & 1) || seq_before != seq_after);
+  for (int i = 0; i < USE_CH_VALUE; i++) {
+    local_data[i] = light_ch_data[i];
+  }
 
   updateStrobe(local_data[STROBE_CH - 1]);
 
@@ -321,8 +316,8 @@ void updateInfo() {
   display_A.print("Wifi: ");
   display_A.println(SSID);
   display_A.print("IP: ");
-  if (WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0)) {
-    display_A.println(WiFi.localIP());
+  if (g_local_ip != IPAddress(0, 0, 0, 0)) {
+    display_A.println(g_local_ip);  // core0 がキャッシュした値（WiFi を直接呼ばない）
   } else {
     display_A.println("disconnected");
   }
@@ -373,28 +368,27 @@ void setup() {
   while (!connectToWifi()) {
     appendStartupLog("Retrying WiFi...");
   }
+  g_local_ip = WiFi.localIP();  // core1 表示用にキャッシュ（以降 WiFi は core0 専有）
 
   artnet.setArtDmxCallback(onDmxFrame);
   artnet.begin();
+
+  // ここから core1 が OLED 描画を開始してよい（core0 はもう Wire1 に触れない）
+  g_render_enabled = true;
 }
 
 void loop() {
-  // core0: ArtNet受信 + 表示 + FPSカウント
+  // core0: Art-Net 受信ドレイン → DAC 出力 → ストロボ → FPS。
+  // OLED 描画は一切行わない（受信をブロックしないため core1 へ分離）。
+  //
   // 受信キューに溜まったフレームを毎回すべて処理し、最新フレームへ追いつかせる。
-  // 1回だけ read() すると OLED 描画でブロックした隙に溜まったパケットが
-  // 消化しきれず、表示・出力ともに遅延(backlog)が蓄積していく。
+  // arduino-pico の UDP 受信キューは ~4 パケットと浅く、ブロックすると溢れて破棄される。
   while (artnet.read() != 0) {
   }
 
+  outDAC();  // 受信直後に最新値を出力（delay 無し＝ストロボの時間分解能が高い）
+
   unsigned long now = millis();
-
-  // 値表示 OLED は最大 10Hz に間引く（毎フレーム描画すると受信を妨げるため）
-  static unsigned long lastDmxDisplay = 0;
-  if (now - lastDmxDisplay >= 100) {
-    updateDmxDisplay();
-    lastDmxDisplay = now;
-  }
-
   if (now - lastFpsTime >= 1000) {
     uint32_t in_now = in_frameCount;
     uint32_t out_now = out_frameCount;
@@ -403,16 +397,34 @@ void loop() {
     last_in_frameCount = in_now;
     last_out_frameCount = out_now;
     lastFpsTime = now;
-    updateInfo();
   }
 }
 
-// ===== Core1: DAC出力 =====
+// ===== Core1: OLED 描画専用 =====
 void setup1() {
-  // core1の初期化が必要な場合はここへ
+  // core1 の初期化が必要な場合はここへ
 }
 
 void loop1() {
-  outDAC();
-  delay(1);  // ~1kHz: ストロボの時間分解能を上げる（I2Cは差分書き込みで抑制）
+  // OLED 描画のみ。低速（全画面 ~23ms）でも core0 の受信には一切影響しない。
+  if (!g_render_enabled) {
+    delay(5);  // setup() 完了までは Wire1 に触れない（起動ログとの競合回避）
+    return;
+  }
+
+  unsigned long now = millis();
+
+  static unsigned long lastDmxDisplay = 0;
+  if (now - lastDmxDisplay >= 200) {  // 値表示 約5Hz
+    updateDmxDisplay();
+    lastDmxDisplay = now;
+  }
+
+  static unsigned long lastInfoDisplay = 0;
+  if (now - lastInfoDisplay >= 1000) {  // 情報表示 1Hz
+    updateInfo();
+    lastInfoDisplay = now;
+  }
+
+  delay(5);
 }
