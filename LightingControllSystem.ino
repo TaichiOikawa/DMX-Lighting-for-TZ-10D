@@ -1,4 +1,5 @@
 #include <WiFi.h>
+#include <WebServer.h>
 #include <Wire.h>
 #include <EEPROM.h>
 #include <ArtnetWifi.h>
@@ -6,6 +7,7 @@
 #include <Adafruit_SSD1306.h>
 #include "DFRobot_GP8403.h"
 #include "secrets.h"
+#include "dashboard_html.h"
 
 // ===== WiFi =====
 // SSID / PASSWORD は secrets.h で定義する（リポジトリには含めない）。
@@ -70,6 +72,16 @@ bool dac_output_primed = false;
 volatile bool g_render_enabled = false;
 // 接続後に core0 がキャッシュした IP。core1 は WiFi を直接呼ばずこれを読む
 IPAddress g_local_ip;
+
+// ===== ネットワーク状態（core0 が更新、core1 は表示用に読むだけ） =====
+// 設定用アクセスポイント。CYW43439 はシングルラジオなので AP を上げると
+// STA 側と電波を共有し、Art-Net の受信ジッタとロスが増える。常時起動はしない。
+#define AP_SSID "LightCtrl-Setup"
+#define AP_PASSWORD "lightctrl"  // WPA2 は 8 文字以上が必要
+
+volatile bool g_sta_connected = false;  // ルーターに STA 接続できているか
+volatile bool g_ap_active = false;      // 設定用 AP が起動中か
+IPAddress g_ap_ip;
 
 // ===== Strobe =====
 volatile bool strobe_gate = true;  // true=出力ON, false=出力OFF
@@ -433,6 +445,92 @@ void updateInfo() {
 }
 
 
+// ===== Web Dashboard（core0 で動作） =====
+// handleClient() は呼び出しをまたぐ非ブロッキング状態機械なので、Art-Net の
+// ドレインと DAC 出力の後に毎ループ 1 回呼んでも受信を止めない。
+// ただし enableDelay(false) を必ず設定すること（既定では未接続時に delay(1) が入る）。
+WebServer server(80);
+
+static void ipToStr(const IPAddress& ip, char* out, size_t len) {
+  snprintf(out, len, "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+}
+
+// SSID には " や \ が含まれうるので JSON 用にエスケープする
+static void jsonEscape(const char* src, char* out, size_t len) {
+  size_t o = 0;
+  for (size_t i = 0; src[i] && o + 2 < len; ++i) {
+    char c = src[i];
+    if (c == '"' || c == '\\') {
+      out[o++] = '\\';
+      out[o++] = c;
+    } else if ((uint8_t)c < 0x20) {
+      continue;  // 制御文字は落とす
+    } else {
+      out[o++] = c;
+    }
+  }
+  out[o] = '\0';
+}
+
+static void sendJsonError(int code, const char* message) {
+  char buf[128];
+  char esc[80];
+  jsonEscape(message, esc, sizeof(esc));
+  snprintf(buf, sizeof(buf), "{\"error\":\"%s\"}", esc);
+  server.send(code, "application/json", buf);
+}
+
+void handleRoot() {
+  server.sendHeader("Cache-Control", "no-store");
+  server.send_P(200, "text/html; charset=utf-8", DASHBOARD_HTML);
+}
+
+void handleStatus() {
+  char ip_str[16];
+  char ap_ip_str[16];
+  char ssid_esc[72];
+  ipToStr(g_local_ip, ip_str, sizeof(ip_str));
+  ipToStr(g_ap_ip, ap_ip_str, sizeof(ap_ip_str));
+  jsonEscape(g_config.ssid, ssid_esc, sizeof(ssid_esc));
+
+  char buf[512];
+  int n = snprintf(buf, sizeof(buf),
+                   "{\"mode\":\"%s\",\"ssid\":\"%s\",\"ip\":\"%s\",\"rssi\":%d,"
+                   "\"ap\":%s,\"ap_ssid\":\"%s\",\"ap_ip\":\"%s\","
+                   "\"universe\":%u,\"start\":%u,\"in_fps\":%d,\"out_fps\":%d,\"ch\":[",
+                   g_sta_connected ? "sta" : "ap",
+                   ssid_esc,
+                   g_sta_connected ? ip_str : ap_ip_str,
+                   g_sta_connected ? (int)WiFi.RSSI() : 0,
+                   g_ap_active ? "true" : "false",
+                   AP_SSID,
+                   ap_ip_str,
+                   (unsigned)g_universe, (unsigned)g_start_ch,
+                   in_fps, out_fps);
+
+  for (int i = 0; i < USE_CH_VALUE && n > 0 && (size_t)n < sizeof(buf); i++) {
+    n += snprintf(buf + n, sizeof(buf) - n, "%s%u", i ? "," : "", (unsigned)display_ch_data[i]);
+  }
+  if (n > 0 && (size_t)n < sizeof(buf)) {
+    snprintf(buf + n, sizeof(buf) - n, "]}");
+  }
+
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", buf);
+}
+
+void handleNotFound() {
+  sendJsonError(404, "not found");
+}
+
+void setupWebServer() {
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/api/status", HTTP_GET, handleStatus);
+  server.onNotFound(handleNotFound);
+  server.enableDelay(false);  // 未接続時の delay(1) を無効化（loop の周期を落とさない）
+  server.begin();
+}
+
 // ===== Core0: WiFi / ArtNet =====
 void setup() {
   Serial.begin(115200);
@@ -473,9 +571,13 @@ void setup() {
     appendStartupLog("Retrying WiFi...");
   }
   g_local_ip = WiFi.localIP();  // core1 表示用にキャッシュ（以降 WiFi は core0 専有）
+  g_sta_connected = true;
 
   artnet.setArtDmxCallback(onDmxFrame);
   artnet.begin();
+
+  setupWebServer();
+  appendStartupLog("Web ready.");
 
   // ここから core1 が OLED 描画を開始してよい（core0 はもう Wire1 に触れない）
   g_render_enabled = true;
@@ -491,6 +593,9 @@ void loop() {
   }
 
   outDAC();  // 受信直後に最新値を出力（delay 無し＝ストロボの時間分解能が高い）
+
+  // Art-Net より後に置く。非ブロッキングなのでクライアントが居なければ即 return
+  server.handleClient();
 
   unsigned long now = millis();
   if (now - lastFpsTime >= 1000) {
