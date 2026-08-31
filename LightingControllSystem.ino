@@ -113,6 +113,42 @@ IPAddress g_local_ip;
 #define SRC_USB 2
 volatile uint8_t g_active_source = SRC_NONE;
 
+// ===== 運転モード =====
+// 1: MODE_USB    … DMX は USB シリアル。設定用 AP を常時起動して設定を受け付ける。
+// 2: MODE_ARTNET … DMX は Art-Net。STA 接続に失敗したときだけ AP へフォールバック。
+// モードは受信ソースの調停も兼ねる（選んでいない側の DMX は捨てる）。
+#define MODE_USB 0
+#define MODE_ARTNET 1
+
+// ビルド構成で片方の経路しか存在しないときはスイッチを読まずに固定する
+#if ENABLE_WIFI && ENABLE_USB_DMX
+#define MODE_SWITCH_ACTIVE 1
+#define MODE_DEFAULT MODE_USB
+#elif ENABLE_WIFI
+#define MODE_SWITCH_ACTIVE 0
+#define MODE_DEFAULT MODE_ARTNET
+#else
+#define MODE_SWITCH_ACTIVE 0
+#define MODE_DEFAULT MODE_USB
+#endif
+
+// core0 が setup() で確定させ、以降は読むだけ（core1 は表示に使う）。
+volatile uint8_t g_mode = MODE_DEFAULT;
+
+#if MODE_SWITCH_ACTIVE
+// ===== モード切替スイッチ =====
+// GND との間に SPST トグルスイッチを入れる（内部プルアップ）。
+//   OPEN   (HIGH) = MODE_USB
+//   CLOSED (LOW)  = MODE_ARTNET
+// スイッチ未実装の基板はプルアップで HIGH＝USB モードになる。起動時に WiFi を
+// 待たず、AP から設定に入れる側をデフォルトにしてある。
+// GP2/GP3 は Wire1、GP4/GP5 は Wire が使うので避けること。
+#define MODE_SWITCH_PIN 15
+// この時間だけ同じ位置で安定したらモード変更とみなす[ms]。変更は再起動を伴うので、
+// ボタンのデバウンス（数十 ms）より長く取り、接点のばたつきで再起動させない。
+#define MODE_SWITCH_STABLE_MS 500
+#endif
+
 #if ENABLE_WIFI
 // ===== ネットワーク状態（core0 が更新、core1 は表示用に読むだけ） =====
 // 設定用アクセスポイント。CYW43439 はシングルラジオなので AP を上げると
@@ -123,18 +159,9 @@ volatile uint8_t g_active_source = SRC_NONE;
 volatile bool g_sta_connected = false;  // ルーターに STA 接続できているか
 volatile bool g_ap_active = false;      // 設定用 AP が起動中か
 IPAddress g_ap_ip;
-
-// ===== 設定モード切替ボタン =====
-// GND との間にモーメンタリスイッチを入れる（内部プルアップ、押下で LOW）。
-// GP2/GP3 は Wire1、GP4/GP5 は Wire が使うので避けること。
-#define AP_BUTTON_PIN 15
-#define AP_BUTTON_DEBOUNCE_MS 40
-#define AP_ARM_TIMEOUT_MS 5000  // 1 回目の押下からこの時間で「もう一度」待ちを解除
-
-volatile bool g_ap_arm_prompt = false;  // 「もう一度押すと設定モード」表示中
 #endif
 
-// core1 に即時再描画を要求するカウンタ。ボタン操作の反応が 1Hz 待ちに
+// core1 に即時再描画を要求するカウンタ。AP の起動 / 停止の反応が 1Hz 待ちに
 // ならないよう、状態が変わったら core0 がこれを進める。
 volatile uint32_t g_info_version = 0;
 
@@ -423,9 +450,13 @@ bool connectToWifi(void) {
 volatile uint32_t g_ap_idle_since = 0;
 volatile uint32_t g_ap_stop_at = 0;  // 0 = 予約なし
 
+// 再起動の予約。HTTP レスポンスを送り切ってから、あるいはモード切替を確定して
+// から loop で実行する。
+#define REBOOT_DELAY_MS 1500
+volatile uint32_t g_reboot_at = 0;  // 0 = 予約なし
+
 bool startSetupAp() {
   g_ap_stop_at = 0;
-  g_ap_arm_prompt = false;  // Web 経由で起動したときも確認画面を残さない
   g_ap_idle_since = millis();
   if (g_ap_active) return true;
 
@@ -453,7 +484,8 @@ void stopSetupAp() {
 }
 
 // AP に誰も繋いでいない時間が続いたら自動で落とす（本番中に電波を占有しないため）。
-// STA が繋がっていない＝フォールバック AP のときは唯一の入口なので絶対に落とさない。
+// USB モードの AP と、STA が繋がっていない＝フォールバック AP は唯一の入口なので
+// 絶対に落とさない。
 void serviceSetupAp() {
   uint32_t now = millis();
 
@@ -462,7 +494,7 @@ void serviceSetupAp() {
     return;
   }
 
-  if (!g_ap_active || !g_sta_connected) return;
+  if (!g_ap_active || g_mode == MODE_USB || !g_sta_connected) return;
 
   static uint32_t last_check = 0;
   if (now - last_check < 1000) return;  // cyw43 への問い合わせは 1Hz に抑える
@@ -477,54 +509,33 @@ void serviceSetupAp() {
   }
 }
 
-// ===== 設定モード切替ボタン（core0） =====
-// AP 停止中: 1 回目の押下で「もう一度押すと設定モード」を表示し、
-//            AP_ARM_TIMEOUT_MS 以内の 2 回目で AP を起動する。
-//            誤爆で本番中に電波を占有しないよう 2 度押しにしている。
-// AP 起動中: 1 回の押下で AP を停止する。
-static uint32_t ap_arm_at = 0;
-static uint8_t btn_stable = HIGH;
-static uint8_t btn_last_read = HIGH;
-static uint32_t btn_last_change = 0;
+#if MODE_SWITCH_ACTIVE
+uint8_t readModeSwitch() {
+  return (digitalRead(MODE_SWITCH_PIN) == LOW) ? MODE_ARTNET : MODE_USB;
+}
 
-void onApButtonPressed() {
-  if (g_ap_active) {
-    // フォールバック AP は唯一の入口なので落とさない
-    if (!g_sta_connected) return;
-    g_ap_arm_prompt = false;
-    stopSetupAp();
-    g_info_version++;
+// ===== モード切替スイッチの監視（core0） =====
+// モードは STA 接続 / AP 起動 / Art-Net 開始という起動シーケンス全体を変える。
+// 稼働中に組み替えるより作り直した方が状態が確実なので、切り替わったら再起動する。
+// 本番中の誤操作で落ちないよう MODE_SWITCH_STABLE_MS の安定を要求する。
+void serviceModeSwitch() {
+  static uint8_t last_read = 0xff;
+  static uint32_t stable_since = 0;
+
+  uint32_t now = millis();
+  uint8_t m = readModeSwitch();
+  if (m != last_read) {
+    last_read = m;
+    stable_since = now;
     return;
   }
+  if (m == g_mode || g_reboot_at != 0) return;
+  if ((uint32_t)(now - stable_since) < MODE_SWITCH_STABLE_MS) return;
 
-  if (!g_ap_arm_prompt) {
-    g_ap_arm_prompt = true;
-    ap_arm_at = millis();
-  } else {
-    g_ap_arm_prompt = false;
-    startSetupAp();  // AP 起動は数百 ms かかる（明示操作なので許容）
-  }
-  g_info_version++;
+  hostLogf("Mode switch -> %s, rebooting", m == MODE_USB ? "USB-DMX" : "Art-Net");
+  g_reboot_at = now + REBOOT_DELAY_MS;
 }
-
-void serviceApButton() {
-  uint32_t now = millis();
-
-  uint8_t level = digitalRead(AP_BUTTON_PIN);
-  if (level != btn_last_read) {
-    btn_last_read = level;
-    btn_last_change = now;
-  } else if (level != btn_stable && (now - btn_last_change) >= AP_BUTTON_DEBOUNCE_MS) {
-    btn_stable = level;
-    if (btn_stable == LOW) onApButtonPressed();  // 押下エッジのみ拾う
-  }
-
-  // 2 回目が来なければ「もう一度」待ちを解除
-  if (g_ap_arm_prompt && (uint32_t)(now - ap_arm_at) >= AP_ARM_TIMEOUT_MS) {
-    g_ap_arm_prompt = false;
-    g_info_version++;
-  }
-}
+#endif
 #endif  // ENABLE_WIFI
 
 // ===== Setup DAC =====
@@ -591,12 +602,13 @@ void onDmxFrame(uint16_t universe_in, uint16_t length, uint8_t sequence, uint8_t
 // ===== USB シリアル DMX =====
 void sendInfo() {
   const int wifiFlag = ENABLE_WIFI;  // ホストが Art-Net 併用可否を判断するため
-  char buf[160];
+  // mode が "artnet" の間、ホストが送る DMX は捨てられる（本体スイッチが優先）
+  char buf[192];
   int n = snprintf(buf, sizeof(buf),
-                   "{\"id\":\"LCS\",\"proto\":%d,\"fw\":\"%s\",\"start\":%d,\"ch\":%d,"
-                   "\"strobe\":%d,\"univ\":%d,\"wifi\":%d}",
-                   PROTO_VERSION, FW_VERSION, (int)g_start_ch, USE_CH_VALUE, STROBE_CH,
-                   (int)g_universe, wifiFlag);
+                   "{\"id\":\"LCS\",\"proto\":%d,\"fw\":\"%s\",\"mode\":\"%s\","
+                   "\"start\":%d,\"ch\":%d,\"strobe\":%d,\"univ\":%d,\"wifi\":%d}",
+                   PROTO_VERSION, FW_VERSION, g_mode == MODE_USB ? "usb" : "artnet",
+                   (int)g_start_ch, USE_CH_VALUE, STROBE_CH, (int)g_universe, wifiFlag);
   if (n > 0) sendPacket(PKT_D2H_INFO, (const uint8_t*)buf, (uint16_t)n);
 }
 
@@ -611,10 +623,12 @@ void sendStatus() {
   const char* src = (g_active_source == SRC_USB)      ? "usb"
                     : (g_active_source == SRC_ARTNET) ? "artnet"
                                                       : "none";
-  char buf[128];
+  char buf[160];
   int n = snprintf(buf, sizeof(buf),
-                   "{\"in\":%d,\"out\":%d,\"src\":\"%s\",\"link\":%d,\"strobe\":%d,\"ip\":\"%s\"}",
-                   in_fps, out_fps, src, g_usb_link ? 1 : 0, strobe_gate ? 1 : 0, ipText);
+                   "{\"in\":%d,\"out\":%d,\"mode\":\"%s\",\"src\":\"%s\",\"link\":%d,"
+                   "\"strobe\":%d,\"ip\":\"%s\"}",
+                   in_fps, out_fps, g_mode == MODE_USB ? "usb" : "artnet", src,
+                   g_usb_link ? 1 : 0, strobe_gate ? 1 : 0, ipText);
   if (n > 0) sendPacket(PKT_D2H_STATUS, (const uint8_t*)buf, (uint16_t)n);
 }
 
@@ -622,6 +636,7 @@ void handleHostPacket(uint8_t type, const uint8_t* payload, uint16_t len) {
   g_host_seen = true;
   switch (type) {
     case PKT_H2D_DMX: {
+      if (g_mode != MODE_USB) break;  // Art-Net モード中は USB の DMX を受け付けない
       // 送られてこなかった上位チャンネルは現在値を維持（Art-Net と同じ扱い）
       uint8_t values[USE_CH_VALUE];
       for (int i = 0; i < USE_CH_VALUE; i++) values[i] = light_ch_data[i];
@@ -636,6 +651,7 @@ void handleHostPacket(uint8_t type, const uint8_t* payload, uint16_t len) {
       sendInfo();
       break;
     case PKT_H2D_BLACKOUT: {
+      if (g_mode != MODE_USB) break;
       uint8_t values[USE_CH_VALUE] = {0};
       applyDmxValues(values, SRC_USB);
       g_usb_last_frame_ms = millis();
@@ -854,20 +870,8 @@ void outDAC() {
 }
 
 #if ENABLE_WIFI
-// ボタン 1 回目の押下で出す確認画面
-void renderApPrompt() {
-  display_A.clearDisplay();
-  display_A.setCursor(0, 0);
-  display_A.println("** SETUP MODE? **");
-  display_A.println();
-  display_A.println("Press button again");
-  display_A.println("to start setup AP.");
-  display_A.println();
-  display_A.println("(cancels in 5s)");
-  display_A.display();
-}
-
-// 設定用 AP 起動中の専用画面。接続に必要な情報だけを大きく出す。
+// Art-Net モードで STA に失敗したときの専用画面。Art-Net が来ない以上 FPS を
+// 出しても意味がないので、復旧に必要な情報だけを大きく出す。
 void renderApInfo() {
   display_A.clearDisplay();
   display_A.setCursor(0, 0);
@@ -883,19 +887,16 @@ void renderApInfo() {
   display_A.print(g_universe);
   display_A.print(" Start:");
   display_A.println(g_start_ch);
-  // フォールバック AP はボタンでは解除できない（唯一の入口のため）
-  display_A.println(g_sta_connected ? "Btn=exit setup" : "WiFi NG - AP only");
+  display_A.println("WiFi NG - AP only");
   display_A.display();
 }
 #endif  // ENABLE_WIFI
 
 void updateInfo() {
 #if ENABLE_WIFI
-  if (g_ap_arm_prompt) {
-    renderApPrompt();
-    return;
-  }
-  if (g_ap_active) {
+  // AP 専用画面に切り替えるのは Art-Net モードで STA に失敗したときだけ。
+  // USB モードの AP は常時起動なので、これで覆うと運転画面が二度と出てこない。
+  if (g_mode == MODE_ARTNET && g_ap_active && !g_sta_connected) {
     renderApInfo();
     return;
   }
@@ -903,15 +904,24 @@ void updateInfo() {
 
   display_A.clearDisplay();
   display_A.setCursor(0, 0);
+  display_A.print("MODE: ");
+  display_A.println(g_mode == MODE_USB ? "USB-DMX" : "Art-Net");
 #if ENABLE_WIFI
-  // WiFi / IP。値はすべて core0 がキャッシュしたもので、WiFi API は直接呼ばない
-  display_A.print("Wifi: ");
-  display_A.println(g_config.ssid);
-  display_A.print("IP: ");
+  // 「今どこから設定画面に入れるか」を 2 行で出す。値はすべて core0 が
+  // キャッシュしたもので、WiFi API は直接呼ばない。
   if (g_sta_connected && g_local_ip != IPAddress(0, 0, 0, 0)) {
+    display_A.print("Wifi: ");
+    display_A.println(g_config.ssid);
+    display_A.print("IP: ");
     display_A.println(g_local_ip);
+  } else if (g_ap_active) {
+    display_A.print("AP: ");
+    display_A.println(AP_SSID);
+    display_A.print("IP: ");
+    display_A.println(g_ap_ip);
   } else {
-    display_A.println("disconnected");
+    display_A.println("Wifi: disconnected");
+    display_A.println("IP: ---");
   }
 #else
   display_A.println("Wifi: off");
@@ -932,7 +942,6 @@ void updateInfo() {
   display_A.print(g_universe);
   display_A.print(" Start:");
   display_A.println(g_start_ch);
-  display_A.println();
   display_A.print("IN FPS: ");
   display_A.println(in_fps);
   display_A.print("OUT FPS: ");
@@ -947,10 +956,6 @@ void updateInfo() {
 // ドレインと DAC 出力の後に毎ループ 1 回呼んでも受信を止めない。
 // ただし enableDelay(false) を必ず設定すること（既定では未接続時に delay(1) が入る）。
 WebServer server(80);
-
-// 再起動の予約。HTTP レスポンスを送り切ってから loop で実行する
-#define REBOOT_DELAY_MS 1500
-volatile uint32_t g_reboot_at = 0;  // 0 = 予約なし
 
 static void ipToStr(const IPAddress& ip, char* out, size_t len) {
   snprintf(out, len, "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
@@ -996,9 +1001,10 @@ void handleStatus() {
 
   char buf[512];
   int n = snprintf(buf, sizeof(buf),
-                   "{\"mode\":\"%s\",\"ssid\":\"%s\",\"ip\":\"%s\",\"rssi\":%d,"
+                   "{\"mode\":\"%s\",\"net\":\"%s\",\"ssid\":\"%s\",\"ip\":\"%s\",\"rssi\":%d,"
                    "\"ap\":%s,\"ap_ssid\":\"%s\",\"ap_ip\":\"%s\","
                    "\"universe\":%u,\"start\":%u,\"in_fps\":%d,\"out_fps\":%d,\"ch\":[",
+                   g_mode == MODE_USB ? "usb" : "artnet",
                    g_sta_connected ? "sta" : "ap",
                    ssid_esc,
                    g_sta_connected ? ip_str : ap_ip_str,
@@ -1096,6 +1102,11 @@ void handleSetAp() {
       return;
     }
   } else {
+    if (g_mode == MODE_USB) {
+      // USB モードの AP は設定用の唯一の入口なので停止させない
+      sendJsonError(409, "cannot stop AP in USB mode");
+      return;
+    }
     if (!g_sta_connected) {
       // フォールバック AP は唯一の入口なので停止させない
       sendJsonError(409, "cannot stop AP while not connected to a router");
@@ -1137,8 +1148,11 @@ void setupWebServer() {
 // ===== Core0: 受信 / DAC 出力 =====
 void setup() {
   Serial.begin(115200);  // USB CDC なのでボーレートは名目値（実効は USB の速度）
-#if ENABLE_WIFI
-  pinMode(AP_BUTTON_PIN, INPUT_PULLUP);  // 設定モード切替ボタン（押下で LOW）
+#if MODE_SWITCH_ACTIVE
+  // モードは起動シーケンスそのものを変えるので、何よりも先に確定させる
+  pinMode(MODE_SWITCH_PIN, INPUT_PULLUP);
+  delay(1);  // 内部プルアップが立ち上がるまでの猶予
+  g_mode = readModeSwitch();
 #endif
   Wire.begin();
   Wire.setClock(I2C_DAC_CLOCK);
@@ -1166,6 +1180,7 @@ void setup() {
   g_universe = g_config.universe;
   g_start_ch = g_config.start_ch;
   appendStartupLog(cfg_restored ? "Config: restored." : "Config: defaults.");
+  appendStartupLog(g_mode == MODE_USB ? "Mode: USB-DMX" : "Mode: Art-Net");
 
   configurateDAC();
 
@@ -1175,27 +1190,34 @@ void setup() {
 #endif
 
 #if ENABLE_WIFI
-  // ステーションモードにし、Art-Net(UDP ブロードキャスト)を取りこぼさないよう
-  // 省電力を無効化する（どちらも WiFi.begin の前に設定する必要がある）
-  WiFi.mode(WIFI_STA);
+  // Art-Net(UDP ブロードキャスト)を modem sleep で取りこぼさないよう省電力を
+  // 無効化する（WiFi を上げる前に設定する必要がある）
   WiFi.noLowPowerMode();
-  // STA 接続を数回試す。無限リトライにすると、間違った SSID を保存した時点で
-  // 復旧手段が無くなる（駄目なら設定用 AP にフォールバックして起動を続ける）。
-  for (uint8_t attempt = 0; attempt < WIFI_MAX_ATTEMPTS; ++attempt) {
-    if (connectToWifi()) break;
-    if (attempt + 1 < WIFI_MAX_ATTEMPTS) appendStartupLog("Retrying WiFi...");
-  }
 
-  g_sta_connected = (WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0));
+  if (g_mode == MODE_ARTNET) {
+    WiFi.mode(WIFI_STA);
+    // STA 接続を数回試す。無限リトライにすると、間違った SSID を保存した時点で
+    // 復旧手段が無くなるので、駄目なら AP にフォールバックして起動を続ける。
+    for (uint8_t attempt = 0; attempt < WIFI_MAX_ATTEMPTS; ++attempt) {
+      if (connectToWifi()) break;
+      if (attempt + 1 < WIFI_MAX_ATTEMPTS) appendStartupLog("Retrying WiFi...");
+    }
+    g_sta_connected = (WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0));
+  }
+  // USB モードは STA を一切試さない。ルーターの有無に関係なく即座に設定用 AP を
+  // 上げる（DMX は USB から来るので、WiFi は設定のためだけに使う）。
+
   if (g_sta_connected) {
     g_local_ip = WiFi.localIP();  // core1 表示用にキャッシュ（以降 WiFi は core0 専有）
     artnet.setArtDmxCallback(onDmxFrame);
     artnet.begin();
   } else {
-    // USB 単独でも運用は続くが、設定を直せるよう AP は必ず上げる
-    appendStartupLog("AP fallback:");
+    // USB モードでは常設、Art-Net モードでは接続失敗時のフォールバック。
+    // どちらも設定に入れる唯一の入口なので、以後 AP は落とさない。
+    appendStartupLog(g_mode == MODE_USB ? "Setup AP:" : "AP fallback:");
     if (startSetupAp()) {
       appendStartupLog(AP_SSID);
+      appendStartupLog("PASS:" AP_PASSWORD);
       String ap_ip_text = g_ap_ip.toString();
       appendStartupLog(ap_ip_text.c_str());
     } else {
@@ -1233,10 +1255,12 @@ void loop() {
   // Art-Net より後に置く。非ブロッキングなのでクライアントが居なければ即 return
   server.handleClient();
 
-  serviceApButton();  // 設定モード切替ボタン（デバウンス + 2 度押し判定）
-  serviceSetupAp();   // 設定用 AP の遅延停止 / 無操作タイムアウト
+#if MODE_SWITCH_ACTIVE
+  serviceModeSwitch();  // スイッチが動いていたら再起動を予約する
+#endif
+  serviceSetupAp();  // 設定用 AP の遅延停止 / 無操作タイムアウト
 
-  // 予約された再起動（HTTP レスポンスを送り切る猶予を置いてから実行）
+  // 予約された再起動（レスポンス送出 / モード確定の猶予を置いてから実行）
   if (g_reboot_at != 0 && (int32_t)(millis() - g_reboot_at) >= 0) {
     rp2040.reboot();
   }

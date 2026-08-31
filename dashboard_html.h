@@ -36,7 +36,8 @@ button:disabled{opacity:.5;cursor:default}
 
 <div class="card"><h2>ステータス</h2>
 <table>
-<tr><td>接続モード</td><td id="s_mode">-</td></tr>
+<tr><td>運転モード</td><td id="s_devmode">-</td></tr>
+<tr><td>接続モード</td><td id="s_net">-</td></tr>
 <tr><td>SSID</td><td id="s_ssid">-</td></tr>
 <tr><td>IP アドレス</td><td id="s_ip">-</td></tr>
 <tr><td>電波強度</td><td id="s_rssi">-</td></tr>
@@ -117,10 +118,11 @@ function bars(d){
 
 function render(d){
   $('#conn').textContent='';
-  $('#s_mode').textContent=(d.mode==='ap'?'AP（フォールバック）':'ルーターに接続');
+  $('#s_devmode').textContent=(d.mode==='usb'?'1: USB-DMX（AP で設定）':'2: Art-Net');
+  $('#s_net').textContent=(d.net==='ap'?'AP':'ルーターに接続');
   $('#s_ssid').textContent=d.ssid;
   $('#s_ip').textContent=d.ip;
-  $('#s_rssi').textContent=(d.mode==='ap'?'-':d.rssi+' dBm');
+  $('#s_rssi').textContent=(d.net==='ap'?'-':d.rssi+' dBm');
   $('#s_uni').textContent=d.universe;
   $('#s_start').textContent=d.start;
   $('#s_in').textContent=d.in_fps;
@@ -136,7 +138,7 @@ function render(d){
   }
   apActive=d.ap;
   $('#apstate').textContent=d.ap?('起動中 — http://'+d.ap_ip+'/  SSID: '+d.ap_ssid):'停止中';
-  $('#apon').disabled=d.ap; $('#apoff').disabled=!d.ap;
+  $('#apon').disabled=d.ap; $('#apoff').disabled=(!d.ap||d.mode==='usb');
 }
 
 function poll(){
