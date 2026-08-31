@@ -1,13 +1,17 @@
 #include <WiFi.h>
+#include <WebServer.h>
 #include <Wire.h>
+#include <EEPROM.h>
 #include <ArtnetWifi.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include "DFRobot_GP8403.h"
 #include "secrets.h"
+#include "dashboard_html.h"
 
 // ===== WiFi =====
-// SSID / PASSWORD は secrets.h で定義する（リポジトリには含めない）
+// SSID / PASSWORD は secrets.h で定義する（リポジトリには含めない）。
+// これらは「工場出荷値」で、EEPROM に有効な設定があればそちらが優先される。
 
 // ===== ArtNet =====
 ArtnetWifi artnet;
@@ -44,10 +48,18 @@ DFRobot_GP8403* dacs[] = {&dac_A, &dac_B, &dac_C, &dac_D, &dac_E};
 const uint8_t DAC_COUNT = 5;  // 各 DAC 2ch → 計 10 ライトチャンネル
 
 // ===== DMX Data =====
-#define UNIVERSE 0
-#define START_CH 1
+#define DEFAULT_UNIVERSE 0
+#define DEFAULT_START_CH 1
 #define USE_CH_VALUE 11
 #define STROBE_CH 11
+
+// 開始アドレスの上限：USE_CH_VALUE 分が 512ch に収まる範囲
+#define MAX_START_CH (512 - USE_CH_VALUE + 1)  // = 502
+
+// 実行時パラメータ。書き手は core0（Art-Net コールバック / Web ハンドラ）、
+// 読み手は core0 と core1（表示）。表示側は tearing 許容なので mutex は不要。
+volatile uint16_t g_universe = DEFAULT_UNIVERSE;
+volatile uint16_t g_start_ch = DEFAULT_START_CH;
 
 volatile uint8_t light_ch_data[USE_CH_VALUE];    // core0 専有（callback 書き / outDAC 読み）
 volatile uint8_t display_ch_data[USE_CH_VALUE];  // core0 書き → core1 表示（tearing 許容）
@@ -60,6 +72,29 @@ bool dac_output_primed = false;
 volatile bool g_render_enabled = false;
 // 接続後に core0 がキャッシュした IP。core1 は WiFi を直接呼ばずこれを読む
 IPAddress g_local_ip;
+
+// ===== ネットワーク状態（core0 が更新、core1 は表示用に読むだけ） =====
+// 設定用アクセスポイント。CYW43439 はシングルラジオなので AP を上げると
+// STA 側と電波を共有し、Art-Net の受信ジッタとロスが増える。常時起動はしない。
+#define AP_SSID "LightCtrl-Setup"
+#define AP_PASSWORD "lightctrl"  // WPA2 は 8 文字以上が必要
+
+volatile bool g_sta_connected = false;  // ルーターに STA 接続できているか
+volatile bool g_ap_active = false;      // 設定用 AP が起動中か
+IPAddress g_ap_ip;
+
+// ===== 設定モード切替ボタン =====
+// GND との間にモーメンタリスイッチを入れる（内部プルアップ、押下で LOW）。
+// GP2/GP3 は Wire1、GP4/GP5 は Wire が使うので避けること。
+#define AP_BUTTON_PIN 15
+#define AP_BUTTON_DEBOUNCE_MS 40
+#define AP_ARM_TIMEOUT_MS 5000  // 1 回目の押下からこの時間で「もう一度」待ちを解除
+
+volatile bool g_ap_arm_prompt = false;  // 「もう一度押すと設定モード」表示中
+
+// core1 に即時再描画を要求するカウンタ。ボタン操作の反応が 1Hz 待ちに
+// ならないよう、状態が変わったら core0 がこれを進める。
+volatile uint32_t g_info_version = 0;
 
 // ===== Strobe =====
 volatile bool strobe_gate = true;  // true=出力ON, false=出力OFF
@@ -77,6 +112,93 @@ volatile int out_fps = 0;
 
 void updateInfo();
 void updateDmxDisplay();
+
+// ===== 設定の永続化（EEPROM エミュレーション / フラッシュ 1 セクタ） =====
+// EEPROM.commit() は noInterrupts() + rp2040.idleOtherCore() + flash erase を行うため、
+// 実行中は数十 ms 両コアが止まる。保存は設定変更時のみなので許容する。core0 からのみ呼ぶこと。
+#define CONFIG_MAGIC 0x3153434CUL  // "LCS1"
+#define CONFIG_VERSION 1
+#define EEPROM_SIZE 256
+
+struct AppConfig {
+  uint32_t magic;
+  uint16_t version;
+  uint16_t universe;
+  uint16_t start_ch;
+  char ssid[33];      // 32 文字 + NUL
+  char password[64];  // 63 文字 + NUL
+  uint32_t crc;       // 直前までのバイト列に対する CRC32
+};
+
+AppConfig g_config;
+
+static uint32_t crc32Buf(const uint8_t* data, size_t len) {
+  uint32_t crc = 0xFFFFFFFFUL;
+  for (size_t i = 0; i < len; ++i) {
+    crc ^= data[i];
+    for (uint8_t b = 0; b < 8; ++b) {
+      crc = (crc & 1) ? ((crc >> 1) ^ 0xEDB88320UL) : (crc >> 1);
+    }
+  }
+  return ~crc;
+}
+
+// crc メンバの手前までを対象にする。構造体は必ず memset 済みにして
+// パディングの不定値が CRC を揺らさないようにする。
+static uint32_t configCrc(const AppConfig& cfg) {
+  return crc32Buf((const uint8_t*)&cfg, offsetof(AppConfig, crc));
+}
+
+static bool isValidStartCh(uint16_t ch) {
+  return ch >= 1 && ch <= MAX_START_CH;
+}
+
+void setConfigDefaults(AppConfig& cfg) {
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.magic = CONFIG_MAGIC;
+  cfg.version = CONFIG_VERSION;
+  cfg.universe = DEFAULT_UNIVERSE;
+  cfg.start_ch = DEFAULT_START_CH;
+  strncpy(cfg.ssid, SSID, sizeof(cfg.ssid) - 1);
+  strncpy(cfg.password, PASSWORD, sizeof(cfg.password) - 1);
+}
+
+// 戻り値: true=EEPROM から復元, false=工場出荷値（secrets.h）を採用
+bool loadConfig() {
+  EEPROM.begin(EEPROM_SIZE);
+
+  AppConfig tmp;
+  EEPROM.get(0, tmp);
+  if (tmp.magic == CONFIG_MAGIC && tmp.version == CONFIG_VERSION && configCrc(tmp) == tmp.crc && isValidStartCh(tmp.start_ch)) {
+    tmp.ssid[sizeof(tmp.ssid) - 1] = '\0';
+    tmp.password[sizeof(tmp.password) - 1] = '\0';
+    g_config = tmp;
+    return true;
+  }
+
+  setConfigDefaults(g_config);
+  return false;
+}
+
+bool saveConfig() {
+  g_config.magic = CONFIG_MAGIC;
+  g_config.version = CONFIG_VERSION;
+  g_config.crc = configCrc(g_config);
+  EEPROM.put(0, g_config);
+  return EEPROM.commit();
+}
+
+// 開始アドレス変更を即時反映する。旧アドレスの残値が出力に残らないよう
+// 受信バッファをクリアし、DAC の差分書き込みキャッシュも無効化する。
+void applyStartCh(uint16_t start_ch) {
+  g_start_ch = start_ch;
+  for (int i = 0; i < USE_CH_VALUE; ++i) {
+    light_ch_data[i] = 0;
+    display_ch_data[i] = 0;
+  }
+  dac_output_primed = false;
+  dmx_display_version++;
+}
 
 const uint8_t STARTUP_LOG_ROWS = 6;
 const uint8_t STARTUP_LOG_COLS = 22;
@@ -132,7 +254,7 @@ bool connectToWifi(void) {
 
   appendStartupLog("WiFi Connecting...");
   Serial.print("WiFi Connecting...");
-  WiFi.begin(SSID, PASSWORD);
+  WiFi.begin(g_config.ssid, g_config.password);
 
   // アソシエーション完了かつ DHCP で有効な IP を取得するまで待つ（最大 ~15 秒）
   const int MAX_ATTEMPTS = 60;  // 250ms * 60
@@ -148,11 +270,11 @@ bool connectToWifi(void) {
 
   if (connected) {
     Serial.print("Connected to ");
-    Serial.println(SSID);
+    Serial.println(g_config.ssid);
     Serial.print("IP: ");
     Serial.println(IPAddress(WiFi.localIP()));
     appendStartupLog("Connected to ");
-    appendStartupLog(SSID);
+    appendStartupLog(g_config.ssid);
     appendStartupLog("IP: ");
     String ipText = IPAddress(WiFi.localIP()).toString();
     appendStartupLog(ipText.c_str());
@@ -163,6 +285,128 @@ bool connectToWifi(void) {
   }
 
   return connected;
+}
+
+// ===== 設定用アクセスポイント =====
+// STA 接続中に softAP() を呼ぶと、コアが AP_STA 同時モードに切り替える
+// （WiFiClass.cpp の beginAP() が _wifiHWInitted && WIFI_STA を見て判定）。
+// アソシエーションに失敗した後も _wifiHWInitted は true のままなので、
+// フォールバック時も基本的に AP_STA 扱い（AP は 192.168.4.1、AP 単独なら
+// 192.168.42.1）。IP は決め打ちせず softAPIP() の値を使い、OLED と
+// ダッシュボードに出す。
+//
+// 注意: CYW43439 はシングルラジオなので AP のチャンネルは STA 側に固定され、
+// ビーコン送信と AP クライアント応対の分だけ Art-Net の受信ジッタが増える。
+// また NAT / IP フォワーディングは無効なので、AP に繋いだ端末から
+// ルーター側 LAN やインターネットには抜けられない（設定用途専用）。
+#define WIFI_MAX_ATTEMPTS 3               // 起動時の STA 接続試行回数
+#define SETUP_AP_IDLE_TIMEOUT_MS 600000UL // AP に誰も繋いでいない状態が続いたら自動停止
+#define AP_STOP_DELAY_MS 1000             // 停止要求元へレスポンスを返す猶予
+
+volatile uint32_t g_ap_idle_since = 0;
+volatile uint32_t g_ap_stop_at = 0;  // 0 = 予約なし
+
+bool startSetupAp() {
+  g_ap_stop_at = 0;
+  g_ap_arm_prompt = false;  // Web 経由で起動したときも確認画面を残さない
+  g_ap_idle_since = millis();
+  if (g_ap_active) return true;
+
+  if (!WiFi.softAP(AP_SSID, AP_PASSWORD)) {
+    Serial.println("softAP failed");
+    return false;
+  }
+  g_ap_ip = WiFi.softAPIP();
+  g_ap_active = true;
+  g_info_version++;  // Web 経由で起動した場合も OLED を即座に切り替える
+  Serial.print("Setup AP started: ");
+  Serial.println(g_ap_ip);
+  return true;
+}
+
+void stopSetupAp() {
+  g_ap_stop_at = 0;
+  if (!g_ap_active) return;
+
+  WiFi.softAPdisconnect();
+  g_ap_active = false;
+  g_ap_ip = IPAddress(0, 0, 0, 0);
+  g_info_version++;
+  Serial.println("Setup AP stopped");
+}
+
+// AP に誰も繋いでいない時間が続いたら自動で落とす（本番中に電波を占有しないため）。
+// STA が繋がっていない＝フォールバック AP のときは唯一の入口なので絶対に落とさない。
+void serviceSetupAp() {
+  uint32_t now = millis();
+
+  if (g_ap_stop_at != 0 && (int32_t)(now - g_ap_stop_at) >= 0) {
+    stopSetupAp();
+    return;
+  }
+
+  if (!g_ap_active || !g_sta_connected) return;
+
+  static uint32_t last_check = 0;
+  if (now - last_check < 1000) return;  // cyw43 への問い合わせは 1Hz に抑える
+  last_check = now;
+
+  if (WiFi.softAPgetStationNum() > 0) {
+    g_ap_idle_since = now;
+    return;
+  }
+  if ((uint32_t)(now - g_ap_idle_since) >= SETUP_AP_IDLE_TIMEOUT_MS) {
+    stopSetupAp();
+  }
+}
+
+// ===== 設定モード切替ボタン（core0） =====
+// AP 停止中: 1 回目の押下で「もう一度押すと設定モード」を表示し、
+//            AP_ARM_TIMEOUT_MS 以内の 2 回目で AP を起動する。
+//            誤爆で本番中に電波を占有しないよう 2 度押しにしている。
+// AP 起動中: 1 回の押下で AP を停止する。
+static uint32_t ap_arm_at = 0;
+static uint8_t btn_stable = HIGH;
+static uint8_t btn_last_read = HIGH;
+static uint32_t btn_last_change = 0;
+
+void onApButtonPressed() {
+  if (g_ap_active) {
+    // フォールバック AP は唯一の入口なので落とさない
+    if (!g_sta_connected) return;
+    g_ap_arm_prompt = false;
+    stopSetupAp();
+    g_info_version++;
+    return;
+  }
+
+  if (!g_ap_arm_prompt) {
+    g_ap_arm_prompt = true;
+    ap_arm_at = millis();
+  } else {
+    g_ap_arm_prompt = false;
+    startSetupAp();  // AP 起動は数百 ms かかる（明示操作なので許容）
+  }
+  g_info_version++;
+}
+
+void serviceApButton() {
+  uint32_t now = millis();
+
+  uint8_t level = digitalRead(AP_BUTTON_PIN);
+  if (level != btn_last_read) {
+    btn_last_read = level;
+    btn_last_change = now;
+  } else if (level != btn_stable && (now - btn_last_change) >= AP_BUTTON_DEBOUNCE_MS) {
+    btn_stable = level;
+    if (btn_stable == LOW) onApButtonPressed();  // 押下エッジのみ拾う
+  }
+
+  // 2 回目が来なければ「もう一度」待ちを解除
+  if (g_ap_arm_prompt && (uint32_t)(now - ap_arm_at) >= AP_ARM_TIMEOUT_MS) {
+    g_ap_arm_prompt = false;
+    g_info_version++;
+  }
 }
 
 // ===== Setup DAC =====
@@ -197,12 +441,13 @@ void configurateDAC() {
 
 // ===== ArtNet Callback =====
 void onDmxFrame(uint16_t universe_in, uint16_t length, uint8_t sequence, uint8_t* data) {
-  if (universe_in != UNIVERSE) return;
+  if (universe_in != g_universe) return;
 
   in_frameCount++;
 
+  const int start_offset = (int)g_start_ch - 1;
   for (int i = 0; i < length; i++) {
-    int index = i - (START_CH - 1);
+    int index = i - start_offset;
     if (index >= 0 && index < USE_CH_VALUE) {
       light_ch_data[index] = data[i];
     }
@@ -224,6 +469,7 @@ void updateDmxDisplay() {
   for (int i = 0; i < USE_CH_VALUE; i++) {
     local_display_data[i] = display_ch_data[i];
   }
+  const uint16_t start_ch = g_start_ch;
 
   display_B.clearDisplay();
   display_B.setCursor(0, 0);
@@ -233,7 +479,7 @@ void updateDmxDisplay() {
     for (int col = 0; col < cols; col++) {
       int i = row + col;
       if (i < USE_CH_VALUE) {
-        int ch = START_CH + i;
+        int ch = start_ch + i;
         if (ch < 100) display_B.print(" ");
         if (ch < 10) display_B.print(" ");
         display_B.print(ch);
@@ -310,22 +556,66 @@ void outDAC() {
   dac_output_primed = true;
 }
 
-void updateInfo() {
+// ボタン 1 回目の押下で出す確認画面
+void renderApPrompt() {
   display_A.clearDisplay();
   display_A.setCursor(0, 0);
+  display_A.println("** SETUP MODE? **");
+  display_A.println();
+  display_A.println("Press button again");
+  display_A.println("to start setup AP.");
+  display_A.println();
+  display_A.println("(cancels in 5s)");
+  display_A.display();
+}
+
+// 設定用 AP 起動中の専用画面。接続に必要な情報だけを大きく出す。
+void renderApInfo() {
+  display_A.clearDisplay();
+  display_A.setCursor(0, 0);
+  display_A.println("** SETUP MODE **");
+  display_A.print("SSID:");
+  display_A.println(AP_SSID);
+  display_A.print("PASS:");
+  display_A.println(AP_PASSWORD);
+  display_A.print("IP:  ");
+  display_A.println(g_ap_ip);
+  display_A.println();
+  display_A.print("Univ:");
+  display_A.print(g_universe);
+  display_A.print(" Start:");
+  display_A.println(g_start_ch);
+  // フォールバック AP はボタンでは解除できない（唯一の入口のため）
+  display_A.println(g_sta_connected ? "Btn=exit setup" : "WiFi NG - AP only");
+  display_A.display();
+}
+
+void updateInfo() {
+  if (g_ap_arm_prompt) {
+    renderApPrompt();
+    return;
+  }
+  if (g_ap_active) {
+    renderApInfo();
+    return;
+  }
+
+  display_A.clearDisplay();
+  display_A.setCursor(0, 0);
+  // WiFi / IP。値はすべて core0 がキャッシュしたもので、WiFi API は直接呼ばない
   display_A.print("Wifi: ");
-  display_A.println(SSID);
+  display_A.println(g_config.ssid);
   display_A.print("IP: ");
-  if (g_local_ip != IPAddress(0, 0, 0, 0)) {
-    display_A.println(g_local_ip);  // core0 がキャッシュした値（WiFi を直接呼ばない）
+  if (g_sta_connected && g_local_ip != IPAddress(0, 0, 0, 0)) {
+    display_A.println(g_local_ip);
   } else {
     display_A.println("disconnected");
   }
   display_A.println();
-  display_A.print("DMX Univ: ");
-  display_A.println(UNIVERSE);
-  // display_A.print("DMX Ch: ");
-  // display_A.println(USE_CH_VALUE);
+  display_A.print("Univ:");
+  display_A.print(g_universe);
+  display_A.print(" Start:");
+  display_A.println(g_start_ch);
   display_A.println();
   display_A.print("IN FPS: ");
   display_A.println(in_fps);
@@ -335,9 +625,201 @@ void updateInfo() {
 }
 
 
+// ===== Web Dashboard（core0 で動作） =====
+// handleClient() は呼び出しをまたぐ非ブロッキング状態機械なので、Art-Net の
+// ドレインと DAC 出力の後に毎ループ 1 回呼んでも受信を止めない。
+// ただし enableDelay(false) を必ず設定すること（既定では未接続時に delay(1) が入る）。
+WebServer server(80);
+
+// 再起動の予約。HTTP レスポンスを送り切ってから loop で実行する
+#define REBOOT_DELAY_MS 1500
+volatile uint32_t g_reboot_at = 0;  // 0 = 予約なし
+
+static void ipToStr(const IPAddress& ip, char* out, size_t len) {
+  snprintf(out, len, "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+}
+
+// SSID には " や \ が含まれうるので JSON 用にエスケープする
+static void jsonEscape(const char* src, char* out, size_t len) {
+  size_t o = 0;
+  for (size_t i = 0; src[i] && o + 2 < len; ++i) {
+    char c = src[i];
+    if (c == '"' || c == '\\') {
+      out[o++] = '\\';
+      out[o++] = c;
+    } else if ((uint8_t)c < 0x20) {
+      continue;  // 制御文字は落とす
+    } else {
+      out[o++] = c;
+    }
+  }
+  out[o] = '\0';
+}
+
+static void sendJsonError(int code, const char* message) {
+  char buf[128];
+  char esc[80];
+  jsonEscape(message, esc, sizeof(esc));
+  snprintf(buf, sizeof(buf), "{\"error\":\"%s\"}", esc);
+  server.send(code, "application/json", buf);
+}
+
+void handleRoot() {
+  server.sendHeader("Cache-Control", "no-store");
+  server.send_P(200, "text/html; charset=utf-8", DASHBOARD_HTML);
+}
+
+void handleStatus() {
+  char ip_str[16];
+  char ap_ip_str[16];
+  char ssid_esc[72];
+  ipToStr(g_local_ip, ip_str, sizeof(ip_str));
+  ipToStr(g_ap_ip, ap_ip_str, sizeof(ap_ip_str));
+  jsonEscape(g_config.ssid, ssid_esc, sizeof(ssid_esc));
+
+  char buf[512];
+  int n = snprintf(buf, sizeof(buf),
+                   "{\"mode\":\"%s\",\"ssid\":\"%s\",\"ip\":\"%s\",\"rssi\":%d,"
+                   "\"ap\":%s,\"ap_ssid\":\"%s\",\"ap_ip\":\"%s\","
+                   "\"universe\":%u,\"start\":%u,\"in_fps\":%d,\"out_fps\":%d,\"ch\":[",
+                   g_sta_connected ? "sta" : "ap",
+                   ssid_esc,
+                   g_sta_connected ? ip_str : ap_ip_str,
+                   g_sta_connected ? (int)WiFi.RSSI() : 0,
+                   g_ap_active ? "true" : "false",
+                   AP_SSID,
+                   ap_ip_str,
+                   (unsigned)g_universe, (unsigned)g_start_ch,
+                   in_fps, out_fps);
+
+  for (int i = 0; i < USE_CH_VALUE && n > 0 && (size_t)n < sizeof(buf); i++) {
+    n += snprintf(buf + n, sizeof(buf) - n, "%s%u", i ? "," : "", (unsigned)display_ch_data[i]);
+  }
+  if (n > 0 && (size_t)n < sizeof(buf)) {
+    snprintf(buf + n, sizeof(buf) - n, "]}");
+  }
+
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", buf);
+}
+
+// 開始アドレスの変更。再起動なしで即時反映し、EEPROM にも保存する。
+void handleSetDmx() {
+  if (!server.hasArg("start")) {
+    sendJsonError(400, "start is required");
+    return;
+  }
+
+  long start = server.arg("start").toInt();
+  if (start < 1 || start > MAX_START_CH) {
+    char msg[64];
+    snprintf(msg, sizeof(msg), "start must be 1-%d", MAX_START_CH);
+    sendJsonError(400, msg);
+    return;
+  }
+
+  applyStartCh((uint16_t)start);  // 保存が失敗しても動作には反映させる
+  g_config.start_ch = (uint16_t)start;
+
+  if (!saveConfig()) {
+    sendJsonError(500, "eeprom write failed");
+    return;
+  }
+  server.send(200, "application/json", "{\"ok\":true}");
+}
+
+// WiFi 認証情報の変更。適用には再接続が必要なので保存後に再起動する。
+// パスワードは平文で受け取るが、GET では一切返さない（/api/status に含めない）。
+void handleSetWifi() {
+  if (!server.hasArg("ssid")) {
+    sendJsonError(400, "ssid is required");
+    return;
+  }
+
+  String ssid = server.arg("ssid");
+  String password = server.arg("password");  // 空欄は「変更しない」
+
+  if (ssid.length() == 0 || ssid.length() > sizeof(g_config.ssid) - 1) {
+    sendJsonError(400, "ssid must be 1-32 chars");
+    return;
+  }
+  if (password.length() > sizeof(g_config.password) - 1) {
+    sendJsonError(400, "password must be 63 chars or less");
+    return;
+  }
+
+  strncpy(g_config.ssid, ssid.c_str(), sizeof(g_config.ssid) - 1);
+  g_config.ssid[sizeof(g_config.ssid) - 1] = '\0';
+  if (password.length() > 0) {
+    strncpy(g_config.password, password.c_str(), sizeof(g_config.password) - 1);
+    g_config.password[sizeof(g_config.password) - 1] = '\0';
+  }
+
+  if (!saveConfig()) {
+    sendJsonError(500, "eeprom write failed");
+    return;
+  }
+
+  server.send(200, "application/json", "{\"ok\":true,\"reboot\":true}");
+  g_reboot_at = millis() + REBOOT_DELAY_MS;
+}
+
+// 設定用 AP の起動 / 停止。停止は AP 経由で操作している端末にレスポンスを
+// 返しきれるよう、少し遅らせて実行する。
+void handleSetAp() {
+  if (!server.hasArg("enable")) {
+    sendJsonError(400, "enable is required");
+    return;
+  }
+  bool enable = server.arg("enable").toInt() != 0;
+
+  if (enable) {
+    if (!startSetupAp()) {
+      sendJsonError(500, "failed to start AP");
+      return;
+    }
+  } else {
+    if (!g_sta_connected) {
+      // フォールバック AP は唯一の入口なので停止させない
+      sendJsonError(409, "cannot stop AP while not connected to a router");
+      return;
+    }
+    if (g_ap_active) g_ap_stop_at = millis() + AP_STOP_DELAY_MS;
+  }
+
+  char ip_str[16];
+  ipToStr(g_ap_ip, ip_str, sizeof(ip_str));
+  char buf[96];
+  snprintf(buf, sizeof(buf), "{\"ok\":true,\"ap\":%s,\"ap_ip\":\"%s\"}",
+           enable ? "true" : "false", ip_str);
+  server.send(200, "application/json", buf);
+}
+
+void handleReboot() {
+  server.send(200, "application/json", "{\"ok\":true,\"reboot\":true}");
+  g_reboot_at = millis() + REBOOT_DELAY_MS;
+}
+
+void handleNotFound() {
+  sendJsonError(404, "not found");
+}
+
+void setupWebServer() {
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/api/status", HTTP_GET, handleStatus);
+  server.on("/api/dmx", HTTP_POST, handleSetDmx);
+  server.on("/api/wifi", HTTP_POST, handleSetWifi);
+  server.on("/api/ap", HTTP_POST, handleSetAp);
+  server.on("/api/reboot", HTTP_POST, handleReboot);
+  server.onNotFound(handleNotFound);
+  server.enableDelay(false);  // 未接続時の delay(1) を無効化（loop の周期を落とさない）
+  server.begin();
+}
+
 // ===== Core0: WiFi / ArtNet =====
 void setup() {
   Serial.begin(115200);
+  pinMode(AP_BUTTON_PIN, INPUT_PULLUP);  // 設定モード切替ボタン（押下で LOW）
   Wire.begin();
   Wire.setClock(I2C_CLOCK);
   Wire1.setSDA(I2C1_SDA);
@@ -358,20 +840,48 @@ void setup() {
   display_B.println("Waiting for DMX...");
   display_B.display();
 
+  // EEPROM に保存された設定を復元（無ければ secrets.h / #define の工場出荷値）
+  bool cfg_restored = loadConfig();
+  g_universe = g_config.universe;
+  g_start_ch = g_config.start_ch;
+  appendStartupLog(cfg_restored ? "Config: restored." : "Config: defaults.");
+
   configurateDAC();
 
   // ステーションモードにし、Art-Net(UDP ブロードキャスト)を取りこぼさないよう
   // 省電力を無効化する（どちらも WiFi.begin の前に設定する必要がある）
   WiFi.mode(WIFI_STA);
   WiFi.noLowPowerMode();
-  // WiFi がつながる（有効な IP を取得する）まで起動を待つ
-  while (!connectToWifi()) {
-    appendStartupLog("Retrying WiFi...");
+  // STA 接続を数回試し、駄目なら設定用 AP にフォールバックして起動を続ける。
+  // 無限リトライにすると、間違った SSID を保存した時点で復旧手段が無くなる。
+  bool sta_ok = false;
+  for (uint8_t attempt = 0; attempt < WIFI_MAX_ATTEMPTS; ++attempt) {
+    if (connectToWifi()) {
+      sta_ok = true;
+      break;
+    }
+    if (attempt + 1 < WIFI_MAX_ATTEMPTS) appendStartupLog("Retrying WiFi...");
   }
-  g_local_ip = WiFi.localIP();  // core1 表示用にキャッシュ（以降 WiFi は core0 専有）
+
+  if (sta_ok) {
+    g_local_ip = WiFi.localIP();  // core1 表示用にキャッシュ（以降 WiFi は core0 専有）
+    g_sta_connected = true;
+  } else {
+    appendStartupLog("AP fallback:");
+    if (startSetupAp()) {
+      appendStartupLog(AP_SSID);
+      String ap_ip_text = g_ap_ip.toString();
+      appendStartupLog(ap_ip_text.c_str());
+    } else {
+      appendStartupLog("AP start FAILED.");
+    }
+  }
 
   artnet.setArtDmxCallback(onDmxFrame);
   artnet.begin();
+
+  setupWebServer();
+  appendStartupLog("Web ready.");
 
   // ここから core1 が OLED 描画を開始してよい（core0 はもう Wire1 に触れない）
   g_render_enabled = true;
@@ -387,6 +897,17 @@ void loop() {
   }
 
   outDAC();  // 受信直後に最新値を出力（delay 無し＝ストロボの時間分解能が高い）
+
+  // Art-Net より後に置く。非ブロッキングなのでクライアントが居なければ即 return
+  server.handleClient();
+
+  serviceApButton();  // 設定モード切替ボタン（デバウンス + 2 度押し判定）
+  serviceSetupAp();   // 設定用 AP の遅延停止 / 無操作タイムアウト
+
+  // 予約された再起動（HTTP レスポンスを送り切る猶予を置いてから実行）
+  if (g_reboot_at != 0 && (int32_t)(millis() - g_reboot_at) >= 0) {
+    rp2040.reboot();
+  }
 
   unsigned long now = millis();
   if (now - lastFpsTime >= 1000) {
@@ -420,9 +941,14 @@ void loop1() {
     lastDmxDisplay = now;
   }
 
+  // 情報表示は 1Hz。ただしボタン操作や AP の起動 / 停止で core0 が
+  // g_info_version を進めたら即座に描き直す（1 秒待たせると反応が鈍く見える）。
   static unsigned long lastInfoDisplay = 0;
-  if (now - lastInfoDisplay >= 1000) {  // 情報表示 1Hz
+  static uint32_t lastInfoVersion = 0;
+  uint32_t info_version = g_info_version;
+  if (now - lastInfoDisplay >= 1000 || info_version != lastInfoVersion) {
     updateInfo();
+    lastInfoVersion = info_version;
     lastInfoDisplay = now;
   }
 
