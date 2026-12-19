@@ -1,8 +1,5 @@
 #pragma once
 
-// Web ダッシュボードの単一ページ。外部 CDN を一切参照しない自己完結 HTML。
-// RP2040 ではフラッシュがメモリマップされるため PROGMEM は実質 no-op だが、
-// WebServer::send_P() に渡す意図を明示するために付けている。
 static const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 <html lang="ja"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -51,6 +48,7 @@ button:disabled{opacity:.5;cursor:default}
 
 <div class="card"><h2>DMX 設定</h2>
 <form id="fdmx">
+<label><span>ユニバース (0-32767)</span><input name="universe" type="number" min="0" max="32767" required></label>
 <label><span>開始アドレス (1-502)</span><input name="start" type="number" min="1" max="502" required></label>
 <button>保存</button>
 </form>
@@ -133,6 +131,7 @@ function render(d){
   // 保存に成功したときだけ primed を戻して再同期する。
   if(!primed){
     primed=true;
+    $('#fdmx').universe.value=d.universe;
     $('#fdmx').start.value=d.start;
     $('#fwifi').ssid.value=d.ssid;
   }
@@ -151,7 +150,8 @@ function poll(){
 
 $('#fdmx').addEventListener('submit',function(e){
   e.preventDefault();
-  post('/api/dmx','start='+encodeURIComponent(this.start.value),'#mdmx','保存しました（即時反映）')
+  var b='universe='+encodeURIComponent(this.universe.value)+'&start='+encodeURIComponent(this.start.value);
+  post('/api/dmx',b,'#mdmx','保存しました（即時反映）')
     .then(function(ok){ if(ok) primed=false; });
 });
 $('#fwifi').addEventListener('submit',function(e){

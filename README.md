@@ -1,27 +1,38 @@
-# Lighting Control System
+<h1 align="center">DMX-Lighting for TZ-10D</h1>
 
-Raspberry Pi Pico W を、Art-Net または専用 USB シリアルから制御できる **10 チャンネル 0–10 V 照明コントローラー**にする Arduino スケッチです。DMX 値を 5 台の 2ch DAC（DFRobot GP8403）へ出力し、2 台の OLED に動作状態とチャンネル値を表示します。
+<p align="center">
+丸茂ディムパック TZ-10D を Raspberry Pi Pico 2W を使用して DMX 化するプロジェクトです。DMX 値を 5 台の 2ch DAC（DFRobot GP8403）へ出力し、10ch の照明を制御します。
+</p>
+
+<p align="center">
+  <a href="./docs/MANUAL.md">取扱説明書</a> ·
+  <a href="https://github.com/TaichiOikawa/DMX-Lighting-for-TZ-10D/releases">ファームウェア</a> ·
+  <a href="https://github.com/TaichiOikawa/DMX-Lighting-for-TZ-10D/issues">Issues</a> ·
+  <a href="mailto:hebimeme@gmail.com">Contact</a> ·
+  <a href="./docs/DEVELOP.md">USB Serial Protocol</a>
+</p>
+
+---
 
 > [!CAUTION]
 > 0–10 V 出力を商用電源へ直接接続しないでください。本機の出力は、0–10 V 制御入力を備えた調光器・照明器具へ接続するための信号です。電源工事が必要な部分は、有資格者が機器メーカーの指示に従って施工してください。
 
-日常の設置・操作方法は [MANUAL.md](MANUAL.md)、USB 通信を実装する場合は [USB_SERIAL_PROTOCOL.md](USB_SERIAL_PROTOCOL.md) を参照してください。
+## **[取扱説明書はこちら](./docs/MANUAL.md)**
 
 ## 主な機能
 
-- DMX 先頭 10ch を 0–10 V のアナログ出力へ変換
-- 11ch 目を全出力共通のストロボとして使用
+- DMX 10ch を 0–10 V のアナログ出力へ変換
+- 全チャンネル共通ストロボ搭載
 - Art-Net（WiFi）と専用 USB CDC プロトコルの 2 系統に対応
-- GP15 のモードスイッチで受信系統を物理的に選択
-- Web ダッシュボードから WiFi と DMX 開始アドレスを設定
+- モードスイッチで受信系統を選択
+- Web ダッシュボードから WiFi と DMX プロパティを設定
 - 設定を Pico W のフラッシュへ保存
 - 2 台の 128×64 OLED にネットワーク状態、受信元、FPS、DMX 値を表示
-- DAC/OLED の I2C タイムアウト検出と自動復旧
 - WiFi 接続失敗時も設定用 AP を起動し、復旧操作が可能
 
 ## 動作モード
 
-標準ビルドでは GP15 と GND の間に接続した SPST スイッチでモードを選びます。
+標準ビルドでは GP14 と GND の間に接続した SPST スイッチでモードを選びます。
 
 | スイッチ | モード | DMX 入力 | ネットワーク動作 |
 | --- | --- | --- | --- |
@@ -47,20 +58,16 @@ Raspberry Pi Pico W を、Art-Net または専用 USB シリアルから制御�
 - DFRobot GP8403 2ch DAC × 5（I2C アドレス `0x58`～`0x5c`）
 - SSD1306 128×64 I2C OLED × 2（アドレス `0x3c`、`0x3d`）
 - モード選択用 SPST スイッチ × 1
-- 用途に適した電源、配線、0–10 V 対応の調光器または照明器具
+- 電源確認用 赤色LED x2
+- 通信確認用 緑色LED x1
+- USB Micro-B端子 給電用 x1
+- ショットキーダイオード 40V1A x1
+- 1kΩ 抵抗 x2
+- 2kΩ 抵抗 x1
 
 ### 信号配線
 
-| Pico W | 接続先 | 備考 |
-| --- | --- | --- |
-| GP2 | OLED SDA | `Wire1`、OLED 2 台を共通接続 |
-| GP3 | OLED SCL | `Wire1`、400 kHz |
-| GP4 | DAC SDA | `Wire`、DAC 5 台を共通接続 |
-| GP5 | DAC SCL | `Wire`、100 kHz |
-| GP15 | モードスイッチ | 反対側を GND へ接続。内部プルアップ使用 |
-| GND | 各機器の GND | 信号基準を共通化 |
-
-DAC のアドレスは A=`0x58`、B=`0x59`、C=`0x5a`、D=`0x5b`、E=`0x5c` に設定します。各 DAC の出力 0/1 が順に照明チャンネルへ割り当てられます。
+配線は [DMX-Lighting-for-TZ-10D-wired.png](./schematic/DMX-Lighting-for-TZ-10D-wired.png) を参照してください。
 
 | DAC | 出力 0 | 出力 1 |
 | --- | --- | --- |
@@ -87,21 +94,19 @@ DAC のアドレスは A=`0x58`、B=`0x59`、C=`0x5a`、D=`0x5b`、E=`0x5c` に�
 
 ## ビルドと書き込み
 
-1. `secrets.h.example` を `secrets.h` へコピーします。
-2. `secrets.h` の `SSID` と `PASSWORD` を初期値として設定します。
-3. Arduino IDE で必要なライブラリを導入するか、`arduino-cli` を使用します。
-4. Pico W を BOOTSEL モードまたは通常のシリアルアップロードで書き込みます。
+1. Arduino IDE で必要なライブラリを導入するか、`arduino-cli` を使用します。
+2. Pico W を BOOTSEL モードまたは通常のシリアルアップロードで書き込みます。
 
 ```sh
 arduino-cli compile --fqbn rp2040:rp2040:rpipicow .
 arduino-cli upload --fqbn rp2040:rp2040:rpipicow -p <PORT> .
 ```
 
-スケッチフォルダー名と `.ino` ファイル名は、どちらも `LightingControllSystem` のままにしてください。
+`.ino` ファイル名は、 `DMX-Lighting-for-TZ-10D.ino` のままにしてください。
 
 ### 機能の切り替え
 
-`LightingControllSystem.ino` 冒頭の定義でビルド構成を変更できます。
+`project_config.h` の定義でビルド構成を変更できます。
 
 | 定義 | 標準値 | 内容 |
 | --- | ---: | --- |
@@ -109,7 +114,7 @@ arduino-cli upload --fqbn rp2040:rp2040:rpipicow -p <PORT> .
 | `ENABLE_WIFI` | `1` | WiFi、Art-Net、Web、設定用 AP、モードスイッチを有効化 |
 | `USB_TIMEOUT_BLACKOUT` | `0` | `1` にすると USB 無通信時に全出力を 0 にする |
 
-`ENABLE_WIFI=0` は USB 専用構成です。この場合はモードスイッチも無効になり、常に USB-DMX モードで動作します。変更時は少なくとも `ENABLE_WIFI=0` と `1` の両方でコンパイルを確認してください。
+`ENABLE_WIFI=0` は USB 専用構成です。この場合はモードスイッチも無効になり、常に USB-DMX モードで動作します。
 
 ## 初期設定と Web ダッシュボード
 
@@ -119,15 +124,17 @@ arduino-cli upload --fqbn rp2040:rp2040:rpipicow -p <PORT> .
 - パスワード: `lightctrl`
 - URL: OLED に表示された AP の IP アドレス（例: `http://192.168.42.1/` または `http://192.168.4.1/`）
 
-AP のアドレスは STA の併用状態によって変わるため、固定値を決め打ちせず OLED の表示を確認してください。ダッシュボードでは次の操作ができます。
+AP のアドレスは STA の併用状態によって変わるため、OLED の表示を確認してください。
+
+ダッシュボードでは次の操作ができます。
 
 - 現在のモード、接続状態、IP、RSSI、FPS、DMX 値の確認
-- DMX 開始アドレスの変更
+- DMX Universe、DMX 開始アドレスの変更
 - WiFi SSID/パスワードの保存
 - 設定用 AP の起動・停止（動作状態により停止不可）
 - 本体の再起動
 
-Universe は状態画面に表示され、Art-Net 受信時に一致するパケットだけを採用します。現在のダッシュボードで変更できる DMX 項目は開始アドレスだけです。標準の Universe は `DEFAULT_UNIVERSE` で指定した 0 です。WiFi 認証情報を保存すると本体は再起動します。保存済み設定が有効な場合は、`secrets.h` と `DEFAULT_*` の値より優先されます。
+Universe は状態画面に表示され、Art-Net 受信時に一致するパケットだけを採用します。WiFi 認証情報を保存すると本体は再起動します。保存済み設定が有効な場合は、`secrets.h` と `DEFAULT_*` の値より優先されます。
 
 ## USB-DMX
 
@@ -137,7 +144,7 @@ USB-DMX は一般的な Enttec Open DMX 互換ではありません。Pico W の
 A5 5A <type> <len16le> <payload> <xor>
 ```
 
-DMX、PING、BLACKOUT の受信と、INFO、STATUS、LOG の送信をサポートします。`Serial` はこの通信専用であり、通常のログ文字列を直接出力しません。ホストアプリの実装方法と完全な仕様は [USB_SERIAL_PROTOCOL.md](USB_SERIAL_PROTOCOL.md) を参照してください。
+DMX、PING、BLACKOUT の受信と、INFO、STATUS、LOG の送信をサポートします。`Serial` はこの通信専用であり、通常のログ文字列を直接出力しません。ホストアプリの実装方法と完全な仕様は [DEVELOP.md](./docs/DEVELOP.md) を参照してください。
 
 ## ソフトウェア構成
 
@@ -148,18 +155,30 @@ DMX、PING、BLACKOUT の受信と、INFO、STATUS、LOG の送信をサポー�
 
 ## ファイル構成
 
+メインの `.ino` は Arduino のスケッチとしてビルドされ、機能ごとの `.cpp` は個別に
+コンパイルされます。共有する型・定数・変数・関数宣言は `app.h` に集約しています。
+
 | ファイル | 内容 |
 | --- | --- |
-| `LightingControllSystem.ino` | 本体ファームウェア |
+| `DMX-Lighting-for-TZ-10D.ino` | 起動・メインループ、共有状態 |
+| `app.h` | 共有する型・定数・変数・モジュール API |
+| `project_config.h` | `ENABLE_*` などのビルド設定 |
+| `config.cpp` | EEPROM 設定、CRC 検証、DMX アドレス反映 |
+| `dmx_input.cpp` | Art-Net / USB 共通の DMX 取り込みと受信 LED |
+| `usb_dmx.cpp` | USB CDC フレーム解析・送信 |
+| `dac_output.cpp` | GP8403 初期化、ストロボ、DAC 出力 |
+| `display.cpp` | 起動ログ、OLED 描画・監視・復旧 |
+| `network.cpp` | WiFi、設定 AP、Art-Net 周辺、Web API |
 | `dashboard_html.h` | 本体内蔵 Web ダッシュボード |
-| `secrets.h.example` | WiFi 初期値のテンプレート |
-| `USB_SERIAL_PROTOCOL.md` | USB フレーム仕様とホスト実装資料 |
-| `MANUAL.md` | 設置・操作説明書 |
-| `IMPROVEMENTS.md` | 改善履歴・設計メモ |
+| `oled.h` / `img-bitmap.h` | OLED 用 RLE ビットマップ描画と画像データ |
 
 ## 制約
 
 - Art-Net と設定用 AP は Pico W の 1 つの無線機能を共有します。AP 併用中は Art-Net の受信余裕が減るため、設定後は不要な AP を停止してください。
 - 設定用 AP に NAT や IP 転送機能はありません。AP 接続端末からアクセスできるのは本機だけです。
 - Art-Net モードでルーターに接続できない場合、Art-Net 受信は開始されませんが、フォールバック AP と Web 設定は利用できます。
-- ライセンスファイルは現在含まれていません。再配布前にプロジェクトのライセンスを定めてください。
+
+## ライセンス
+このプロジェクトは [Apache License 2.0](./LICENCE.md) の下で公開されています。
+
+Copyright 2026 Taichi Oikawa.
